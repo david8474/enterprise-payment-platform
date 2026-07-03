@@ -118,7 +118,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Trivy filesystem scan — ${{ matrix.service }}
-        uses: aquasecurity/trivy-action@0.24.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: services/${{ matrix.service }}
@@ -431,7 +431,7 @@ jobs:
       # WHY: The filesystem scan (job 2) checked source deps. This scan checks
       # the final image layers — OS packages, compiled binaries, system libs.
       - name: Trivy image scan — ${{ matrix.service }}
-        uses: aquasecurity/trivy-action@0.24.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:sha-${{ github.sha }}
           format: sarif
