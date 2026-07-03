@@ -3,7 +3,7 @@
 # Result: ~15MB scratch image with zero OS overhead and no shell to exploit.
 
 # ── Stage 1: Build ───────────────────────────────────────────────────
-FROM golang:1.23-alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 # Install git and ca-certificates for VCS-based modules
 RUN apk add --no-cache git ca-certificates tzdata
