@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0    # full history required for commit analysis
 
@@ -89,7 +89,7 @@ jobs:
       new-release-version: ${{ steps.release.outputs.new_release_version }}
       new-release-git-tag: ${{ steps.release.outputs.new_release_git_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           # Use PAT so the tag push triggers the CI/CD pipeline (GITHUB_TOKEN
