@@ -1,0 +1,220 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Prometheus Recording Rules — Payment Platform
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHY RECORDING RULES EXIST
+# ─────────────────────────
+# Grafana dashboards query Prometheus in real time. Complex aggregations over
+# long time windows (e.g. 30-day error budget burn rate) computed on-the-fly
+# are slow and strain Prometheus. Recording rules pre-compute these aggregations
+# on every evaluation_interval (15s) and store the result as a new time series.
+#
+# Naming convention: <level>:<metric>:<aggregation>
+#   level = job, service, platform
+#   metric = original metric name without unit suffix
+#   aggregation = rate5m, ratio, p99, etc.
+#
+# BURN RATE METHODOLOGY
+# ─────────────────────
+# We use multi-window burn rate alerting (Google SRE Workbook, Chapter 5).
+# Two error budget burn rates are computed per SLO:
+#   Fast burn (1h window): catches sudden spikes. Threshold: 14×
+#   Slow burn (6h window): catches gradual degradation. Threshold: 6×
+# Both windows must exceed their threshold for an alert to fire.
+# This approach minimises false positives while keeping detection time < 1h.
+# ─────────────────────────────────────────────────────────────────────────────
+
+groups:
+
+  # ── HTTP Request Rates ──────────────────────────────────────────────────────
+  - name: http_request_rates
+    interval: 15s
+    rules:
+
+      # Total request rate per service per 5-minute window.
+      # Used by: Grafana "Request Rate" panels, SLO burn rate calculations.
+      - record: job:http_requests:rate5m
+        expr: |
+          sum by (job) (
+            rate(http_requests_total[5m])
+          )
+
+      # HTTP error rate (5xx) per service per 5-minute window.
+      - record: job:http_errors:rate5m
+        expr: |
+          sum by (job) (
+            rate(http_requests_total{status_code=~"5.."}[5m])
+          )
+
+      # Error ratio = errors / total (returns 0 when total=0 via or vector(0)).
+      - record: job:http_error_ratio:rate5m
+        expr: |
+          (
+            job:http_errors:rate5m
+          )
+          /
+          (
+            job:http_requests:rate5m > 0
+          )
+
+      # P50 / P95 / P99 latency per service and endpoint.
+      - record: job:http_request_duration_seconds:p50
+        expr: |
+          histogram_quantile(0.50,
+            sum by (job, le) (
+              rate(http_request_duration_seconds_bucket[5m])
+            )
+          )
+
+      - record: job:http_request_duration_seconds:p95
+        expr: |
+          histogram_quantile(0.95,
+            sum by (job, le) (
+              rate(http_request_duration_seconds_bucket[5m])
+            )
+          )
+
+      - record: job:http_request_duration_seconds:p99
+        expr: |
+          histogram_quantile(0.99,
+            sum by (job, le) (
+              rate(http_request_duration_seconds_bucket[5m])
+            )
+          )
+
+  # ── SLO Error Budget Burn Rate ─────────────────────────────────────────────
+  # SLO target: 99.9% availability (error budget = 0.1% errors per 30 days).
+  # Burn rate = how fast we are consuming the error budget relative to normal.
+  # Burn rate of 1.0 = consuming exactly at the allowed rate.
+  # Burn rate of 14 = consuming 14× faster; 30-day budget exhausted in ~2 days.
+  - name: slo_burn_rates
+    interval: 15s
+    rules:
+
+      # ── Payment Service SLO ──────────────────────────────────────────
+      # 1-hour window error rate (fast burn detection)
+      - record: payment_service:slo_error_rate:1h
+        expr: |
+          sum(rate(http_requests_total{job="payment-service", status_code=~"5.."}[1h]))
+          /
+          sum(rate(http_requests_total{job="payment-service"}[1h]))
+
+      # 6-hour window error rate (slow burn detection)
+      - record: payment_service:slo_error_rate:6h
+        expr: |
+          sum(rate(http_requests_total{job="payment-service", status_code=~"5.."}[6h]))
+          /
+          sum(rate(http_requests_total{job="payment-service"}[6h]))
+
+      # Burn rate: actual_error_rate / SLO_error_budget (0.001 = 99.9% SLO)
+      - record: payment_service:slo_burn_rate:1h
+        expr: payment_service:slo_error_rate:1h / 0.001
+
+      - record: payment_service:slo_burn_rate:6h
+        expr: payment_service:slo_error_rate:6h / 0.001
+
+      # ── Auth Service SLO ─────────────────────────────────────────────
+      - record: auth_service:slo_error_rate:1h
+        expr: |
+          sum(rate(http_requests_total{job="auth-service", status_code=~"5.."}[1h]))
+          /
+          sum(rate(http_requests_total{job="auth-service"}[1h]))
+
+      - record: auth_service:slo_error_rate:6h
+        expr: |
+          sum(rate(http_requests_total{job="auth-service", status_code=~"5.."}[6h]))
+          /
+          sum(rate(http_requests_total{job="auth-service"}[6h]))
+
+      - record: auth_service:slo_burn_rate:1h
+        expr: auth_service:slo_error_rate:1h / 0.001
+
+      - record: auth_service:slo_burn_rate:6h
+        expr: auth_service:slo_error_rate:6h / 0.001
+
+  # ── Payment Business Metrics ───────────────────────────────────────────────
+  - name: payment_business_metrics
+    interval: 15s
+    rules:
+
+      # Payment creation rate (transactions per second).
+      - record: platform:payment_created:rate5m
+        expr: |
+          sum by (currency, payment_method) (
+            rate(payment_created_total[5m])
+          )
+
+      # Payment volume (sum of amounts) per 5-minute window.
+      # Used by finance dashboards to estimate throughput in USD/min.
+      - record: platform:payment_volume:rate5m
+        expr: |
+          sum by (currency) (
+            rate(payment_amount_total[5m])
+          )
+
+      # Refund rate as percentage of creation rate.
+      - record: platform:refund_ratio:rate5m
+        expr: |
+          sum(rate(payment_refund_total[5m]))
+          /
+          sum(rate(payment_created_total[5m]))
+
+      # State transition rate — reveals processing bottlenecks.
+      - record: platform:payment_transitions:rate5m
+        expr: |
+          sum by (from_status, to_status) (
+            rate(payment_state_transitions_total[5m])
+          )
+
+      # Idempotency hit rate — high value means clients are retrying aggressively.
+      - record: platform:idempotency_hit_ratio:rate5m
+        expr: |
+          sum(rate(payment_idempotency_hits_total[5m]))
+          /
+          sum(rate(payment_created_total[5m]))
+
+  # ── Auth Business Metrics ──────────────────────────────────────────────────
+  - name: auth_business_metrics
+    interval: 15s
+    rules:
+
+      # Login failure rate — spike = brute force, config error, or outage.
+      - record: platform:auth_login_failure:rate5m
+        expr: |
+          sum(rate(auth_login_total{status="failure"}[5m]))
+
+      # Account lockout rate — sustained lockouts = distributed brute force.
+      - record: platform:auth_lockout:rate5m
+        expr: |
+          sum(rate(auth_lockout_total[5m]))
+
+      # Token refresh rate — baseline for capacity planning.
+      - record: platform:auth_refresh:rate5m
+        expr: |
+          sum(rate(auth_token_refresh_total[5m]))
+
+  # ── Infrastructure Aggregates ──────────────────────────────────────────────
+  - name: infrastructure_aggregates
+    interval: 30s
+    rules:
+
+      # Kafka consumer lag sum across all payment consumer group partitions.
+      - record: platform:kafka_consumer_lag:sum
+        expr: |
+          sum by (consumergroup, topic) (
+            kafka_consumer_group_lag
+          )
+
+      # PostgreSQL active connections as fraction of max_connections.
+      - record: platform:postgres_connection_utilization
+        expr: |
+          pg_stat_activity_count
+          /
+          pg_settings_max_connections
+
+      # Redis memory usage fraction.
+      - record: platform:redis_memory_utilization
+        expr: |
+          redis_memory_used_bytes
+          /
+          redis_memory_max_bytes

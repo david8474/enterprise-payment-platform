@@ -1,0 +1,3 @@
+tenacity==9.0.0
+pybreaker==1.1.0
+opentelemetry-instrumentation-httpx==0.48b0

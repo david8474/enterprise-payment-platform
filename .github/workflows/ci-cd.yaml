@@ -1,0 +1,775 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# CI/CD Pipeline — Payment Platform
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHY THIS PIPELINE EXISTS
+# ────────────────────────
+# A payment platform handles real money. Every commit that reaches production
+# must pass automated quality gates:
+#
+#   1. CHANGE DETECTION   — Only test/build what changed. Saves ~4 min/run.
+#   2. LINT               — Catch style, type, and logic errors early (free).
+#   3. SECURITY SCAN (fs) — SAST on source before a container is ever built.
+#   4. UNIT TESTS         — Verify domain logic with fast isolated tests.
+#   5. BUILD              — Multi-platform images with layer caching.
+#   6. IMAGE SCAN         — Trivy CVE scan on the final image, fail on CRITICAL.
+#   7. IMAGE SIGN         — Cosign keyless signing (OIDC) — tamper evidence.
+#   8. DEPLOY STAGING     — Kustomize patch with exact SHA; smoke health check.
+#   9. DEPLOY PRODUCTION  — Manual approval gate → Kustomize → rollout status.
+#  10. NOTIFY             — Slack summary on every terminal state.
+#
+# CONCURRENCY
+# ───────────
+# One active run per branch. New push cancels the in-progress run for the same
+# branch so stale deploys never race with fresh ones.
+#
+# PERMISSIONS (principle of least privilege)
+# ──────────────────────────────────────────
+# The top-level permissions block is intentionally restrictive. Each job that
+# needs extras declares only what it requires.
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        default: staging
+        type: choice
+        options: [staging, production]
+
+# One run per branch/PR — cancel the stale run when a new commit arrives.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Default: read-only. Jobs that push/deploy elevate selectively.
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  # e.g.  ghcr.io/acme-corp/payment-platform/auth-service
+  IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/payment-platform
+
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 1 — DETECT CHANGES
+# ─────────────────────────────────────────────────────────────────────────────
+# WHY: Building every service on every commit wastes CI minutes. dorny/paths-
+# filter checks which service directories were touched and exports boolean
+# outputs consumed by downstream jobs via `if:` conditions.
+# ─────────────────────────────────────────────────────────────────────────────
+jobs:
+  detect-changes:
+    name: Detect Changed Services
+    runs-on: ubuntu-latest
+    outputs:
+      auth-service: ${{ steps.filter.outputs.auth-service }}
+      payment-service: ${{ steps.filter.outputs.payment-service }}
+      infrastructure: ${{ steps.filter.outputs.infrastructure }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            auth-service:
+              - 'services/auth-service/**'
+            payment-service:
+              - 'services/payment-service/**'
+            infrastructure:
+              - 'infrastructure/**'
+              - 'helm/**'
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # JOB 2 — SECURITY SCAN (filesystem / SAST)
+  # ─────────────────────────────────────────────────────────────────────────
+  # WHY: Source-level scanning (before docker build) catches hardcoded secrets,
+  # known-bad package versions, and IaC misconfigurations at minimal cost.
+  # We run this in parallel with linting so it doesn't add wall-clock time.
+  # Results upload to the GitHub Security tab (SARIF) for triage.
+  # ─────────────────────────────────────────────────────────────────────────
+  security-scan-fs:
+    name: SAST — ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    permissions:
+      security-events: write   # required to upload SARIF to Security tab
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: auth-service
+            changed: ${{ needs.detect-changes.outputs.auth-service }}
+          - service: payment-service
+            changed: ${{ needs.detect-changes.outputs.payment-service }}
+    if: matrix.changed == 'true' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trivy filesystem scan — ${{ matrix.service }}
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          scan-type: fs
+          scan-ref: services/${{ matrix.service }}
+          format: sarif
+          output: trivy-fs-${{ matrix.service }}.sarif
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+      - name: Upload SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()    # upload even on failure so findings are visible
+        with:
+          sarif_file: trivy-fs-${{ matrix.service }}.sarif
+          category: trivy-fs-${{ matrix.service }}
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # JOB 3 — LINT & TEST: Auth Service (Python / FastAPI)
+  # ─────────────────────────────────────────────────────────────────────────
+  # WHY: ruff is 10-100x faster than flake8; mypy --strict catches type errors
+  # that tests miss; bandit is SAST for Python-specific security anti-patterns
+  # (e.g. assert-used, hardcoded-password); safety checks PyPI advisory DB.
+  # pytest runs with fakeredis so no external services are needed for unit tests
+  # (postgres service container is still needed for repository-layer tests).
+  # ─────────────────────────────────────────────────────────────────────────
+  lint-auth-service:
+    name: Lint — Auth Service
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: needs.detect-changes.outputs.auth-service == 'true' || github.event_name == 'workflow_dispatch'
+    defaults:
+      run:
+        working-directory: services/auth-service
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/auth-service/requirements*.txt
+
+      - name: Install dev dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Ruff lint
+        run: ruff check app/ --output-format=github
+
+      - name: Ruff format check
+        run: ruff format app/ --check
+
+      - name: Mypy strict type check
+        run: mypy app/ --strict --ignore-missing-imports
+
+      - name: Bandit security lint
+        run: bandit -r app/ -ll -ii --exit-zero -f json -o bandit-report.json
+        # -ll = LOW+ severity, -ii = MEDIUM+ confidence
+        # --exit-zero: don't fail here — upload report for review
+        continue-on-error: true
+
+      - name: Upload Bandit report
+        uses: actions/upload-artifact@v4
+        with:
+          name: bandit-report-${{ github.sha }}
+          path: services/auth-service/bandit-report.json
+
+      - name: Safety dependency audit
+        run: safety check -r requirements.txt --json > safety-report.json
+        continue-on-error: true
+
+  test-auth-service:
+    name: Test — Auth Service
+    runs-on: ubuntu-latest
+    needs: lint-auth-service
+    permissions:
+      contents: read
+      checks: write     # for test reporter
+    defaults:
+      run:
+        working-directory: services/auth-service
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: auth_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/auth-service/requirements*.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run Alembic migrations (test DB)
+        run: alembic upgrade head
+        env:
+          DATABASE_URL: postgresql+asyncpg://test:test@localhost:5432/auth_test
+
+      - name: Run pytest
+        run: |
+          pytest tests/ \
+            --cov=app \
+            --cov-report=xml:coverage.xml \
+            --cov-report=term-missing \
+            --cov-fail-under=80 \
+            --junitxml=junit.xml \
+            -v
+        env:
+          DATABASE_URL: postgresql+asyncpg://test:test@localhost:5432/auth_test
+          REDIS_URL: redis://localhost:6379/0
+          JWT_SECRET_KEY: ci-test-secret-key-min-32-chars-long
+          JWT_ALGORITHM: HS256
+          ACCESS_TOKEN_EXPIRE_MINUTES: "15"
+          REFRESH_TOKEN_EXPIRE_DAYS: "7"
+          ENVIRONMENT: testing
+          PAYMENT_SERVICE_URL: http://localhost:8001
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: services/auth-service/coverage.xml
+          flags: auth-service
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Publish test results
+        uses: dorny/test-reporter@v1
+        if: always()
+        with:
+          name: Auth Service Tests
+          path: services/auth-service/junit.xml
+          reporter: java-junit
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # JOB 4 — LINT & TEST: Payment Service (Go)
+  # ─────────────────────────────────────────────────────────────────────────
+  # WHY: golangci-lint aggregates 30+ linters in a single pass. -race detects
+  # data races that appear non-deterministically in production. We enforce 80%
+  # coverage as a regression guard, not as a quality target per se.
+  # ─────────────────────────────────────────────────────────────────────────
+  lint-payment-service:
+    name: Lint — Payment Service
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: needs.detect-changes.outputs.payment-service == 'true' || github.event_name == 'workflow_dispatch'
+    defaults:
+      run:
+        working-directory: services/payment-service
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/payment-service/go.mod
+          cache: true
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.59
+          working-directory: services/payment-service
+          args: --config=../../.golangci.yaml --timeout=5m
+
+  test-payment-service:
+    name: Test — Payment Service
+    runs-on: ubuntu-latest
+    needs: lint-payment-service
+    permissions:
+      contents: read
+      checks: write
+    defaults:
+      run:
+        working-directory: services/payment-service
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/payment-service/go.mod
+          cache: true
+
+      - name: Run tests with race detector
+        run: |
+          go test -race -count=1 -coverprofile=coverage.out -covermode=atomic ./...
+
+      - name: Check coverage threshold (80%)
+        run: |
+          COVERAGE=$(go tool cover -func=coverage.out | grep total | awk '{print $3}' | tr -d '%')
+          echo "Total coverage: ${COVERAGE}%"
+          if (( $(echo "$COVERAGE < 80" | bc -l) )); then
+            echo "::error::Coverage ${COVERAGE}% is below the required 80% threshold"
+            exit 1
+          fi
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: services/payment-service/coverage.out
+          flags: payment-service
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # JOB 5 — BUILD & PUSH DOCKER IMAGES
+  # ─────────────────────────────────────────────────────────────────────────
+  # WHY: Multi-platform builds (amd64 + arm64) allow running on both x86 cloud
+  # nodes and ARM Graviton/M-series nodes. GHA cache (type=gha) stores layers
+  # in the Actions cache API so repeated builds skip unchanged layers.
+  # docker/metadata-action generates all tags deterministically from git refs:
+  #   - develop push  → sha-<COMMIT>
+  #   - main push     → sha-<COMMIT>, latest
+  #   - v1.2.3 tag    → 1.2.3, 1.2, 1, latest
+  # ─────────────────────────────────────────────────────────────────────────
+  build-push:
+    name: Build & Push — ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    needs:
+      - detect-changes
+      - security-scan-fs
+      - test-auth-service
+      - test-payment-service
+    # Only build on push events (not PRs) and only the changed service.
+    # workflow_dispatch always builds both.
+    if: |
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      packages: write       # push to GHCR
+      id-token: write       # cosign OIDC signing
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: auth-service
+            changed: ${{ needs.detect-changes.outputs.auth-service }}
+          - service: payment-service
+            changed: ${{ needs.detect-changes.outputs.payment-service }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU (cross-platform emulation)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+          labels: |
+            org.opencontainers.image.vendor=Payment Platform
+            org.opencontainers.image.licenses=Proprietary
+
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: services/${{ matrix.service }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # GHA cache: fast layer reuse without a dedicated cache registry
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,scope=${{ matrix.service }},mode=max
+          build-args: |
+            VERSION=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+
+      # ── Image Vulnerability Scan (post-build, on final image) ────────────
+      # WHY: The filesystem scan (job 2) checked source deps. This scan checks
+      # the final image layers — OS packages, compiled binaries, system libs.
+      - name: Trivy image scan — ${{ matrix.service }}
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:sha-${{ github.sha }}
+          format: sarif
+          output: trivy-image-${{ matrix.service }}.sarif
+          severity: CRITICAL
+          exit-code: "1"
+
+      - name: Upload image scan SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-image-${{ matrix.service }}.sarif
+          category: trivy-image-${{ matrix.service }}
+
+      # ── Cosign Keyless Image Signing ─────────────────────────────────────
+      # WHY: Signing the image digest (not the tag) creates a tamper-evident
+      # record in the Sigstore transparency log. Deployment tooling can verify
+      # the signature before pulling, blocking image substitution attacks.
+      # Keyless mode uses GitHub's OIDC token — no long-lived key to rotate.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign image digest
+        run: |
+          cosign sign --yes \
+            ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}@${{ steps.build.outputs.digest }}
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+
+      - name: Output image digest
+        run: |
+          echo "## Image: ${{ matrix.service }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Digest:** \`${{ steps.build.outputs.digest }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Tags:**" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # JOB 6 — DEPLOY TO STAGING
+  # ─────────────────────────────────────────────────────────────────────────
+  # WHY: Kustomize is used instead of raw Helm for deployments so that the
+  # cluster state is fully expressed as declarative YAML committed to the repo.
+  # `kustomize edit set image` patches the exact SHA digest into the overlay's
+  # image stanza, making the deployed image 100% traceable to the commit.
+  #
+  # Rollout status wait ensures the pipeline fails fast if pods crash-loop
+  # rather than reporting success before errors appear.
+  # ─────────────────────────────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy → Staging
+    runs-on: ubuntu-latest
+    needs: [build-push]
+    if: |
+      (github.ref == 'refs/heads/develop' && github.event_name == 'push') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging')
+    environment:
+      name: staging
+      url: https://staging.payments.example.com
+    permissions:
+      contents: read
+      id-token: write    # OIDC auth to cloud provider (for kubeconfig)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.30.0
+
+      - name: Set up Kustomize
+        uses: imranismail/setup-kustomize@v2
+        with:
+          kustomize-version: v5.4.1
+
+      - name: Configure kubeconfig (staging)
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.STAGING_KUBECONFIG }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      # Patch the staging overlay to use the exact SHA that was just built and signed.
+      - name: Update staging image tags (Kustomize)
+        working-directory: infrastructure/k8s/overlays/staging
+        run: |
+          kustomize edit set image \
+            ghcr.io/payment-platform/auth-service=${{ env.IMAGE_PREFIX }}/auth-service:sha-${{ github.sha }}
+          kustomize edit set image \
+            ghcr.io/payment-platform/payment-service=${{ env.IMAGE_PREFIX }}/payment-service:sha-${{ github.sha }}
+
+      - name: Apply Kustomize overlay (staging)
+        run: |
+          kubectl apply -k infrastructure/k8s/overlays/staging \
+            --server-side \
+            --force-conflicts
+
+      - name: Wait for auth-service rollout
+        run: |
+          kubectl rollout status deployment/auth-service \
+            -n payments --timeout=300s
+
+      - name: Wait for payment-service rollout
+        run: |
+          kubectl rollout status deployment/payment-service \
+            -n payments --timeout=300s
+
+      # ── Smoke Tests ───────────────────────────────────────────────────────
+      # WHY: A lightweight liveness check immediately after deploy catches
+      # "boots but crashes on first request" failures before k6 load tests run.
+      - name: Smoke test — auth-service health
+        run: |
+          AUTH_URL="https://staging.payments.example.com/auth/health/ready"
+          for i in 1 2 3 4 5; do
+            STATUS=$(curl -sf -o /dev/null -w "%{http_code}" "$AUTH_URL" || echo "000")
+            if [ "$STATUS" = "200" ]; then
+              echo "✅ auth-service healthy (attempt $i)"
+              break
+            fi
+            echo "⏳ Attempt $i: status=$STATUS — retrying in 10s"
+            sleep 10
+          done
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::auth-service smoke test failed after 5 attempts"
+            exit 1
+          fi
+
+      - name: Smoke test — payment-service health
+        run: |
+          PAY_URL="https://staging.payments.example.com/payments/health/ready"
+          for i in 1 2 3 4 5; do
+            STATUS=$(curl -sf -o /dev/null -w "%{http_code}" "$PAY_URL" || echo "000")
+            if [ "$STATUS" = "200" ]; then
+              echo "✅ payment-service healthy (attempt $i)"
+              break
+            fi
+            echo "⏳ Attempt $i: status=$STATUS — retrying in 10s"
+            sleep 10
+          done
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::payment-service smoke test failed after 5 attempts"
+            exit 1
+          fi
+
+      - name: Deployment summary
+        run: |
+          echo "## ✅ Staging Deployment" >> $GITHUB_STEP_SUMMARY
+          echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Commit | \`${{ github.sha }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Actor  | @${{ github.actor }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Auth image | \`sha-${{ github.sha }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Payment image | \`sha-${{ github.sha }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| URL | https://staging.payments.example.com |" >> $GITHUB_STEP_SUMMARY
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # JOB 7 — INTEGRATION / LOAD TEST ON STAGING
+  # ─────────────────────────────────────────────────────────────────────────
+  # WHY: A smoke test proves the service answers; a k6 load test proves it
+  # answers under realistic concurrency within SLO thresholds. Running this
+  # before production gating means regressions never reach prod.
+  # ─────────────────────────────────────────────────────────────────────────
+  integration-test-staging:
+    name: Integration Tests (Staging)
+    runs-on: ubuntu-latest
+    needs: [deploy-staging]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up k6
+        uses: grafana/setup-k6-action@v1
+
+      - name: Run k6 smoke load test
+        uses: grafana/run-k6-action@v1
+        with:
+          path: tests/load/smoke.js
+        env:
+          K6_BASE_URL: https://staging.payments.example.com
+          K6_STAGING_TOKEN: ${{ secrets.STAGING_API_TOKEN }}
+
+      - name: Upload k6 results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: k6-results-${{ github.sha }}
+          path: k6-results/
+          retention-days: 30
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # JOB 8 — DEPLOY TO PRODUCTION
+  # ─────────────────────────────────────────────────────────────────────────
+  # WHY: The `environment: production` block enforces a required-reviewer gate
+  # in GitHub Environments — a human must click Approve before this job runs.
+  # This satisfies SOC 2 CC8.1 (change management) controls.
+  #
+  # We use `--server-side` apply with `--force-conflicts` to handle field
+  # manager conflicts that arise when multiple tools manage the same cluster.
+  # ─────────────────────────────────────────────────────────────────────────
+  deploy-production:
+    name: Deploy → Production
+    runs-on: ubuntu-latest
+    needs: [integration-test-staging]
+    if: |
+      (github.ref == 'refs/heads/main' && github.event_name == 'push') ||
+      (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'production')
+    environment:
+      name: production
+      url: https://payments.example.com
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.30.0
+
+      - name: Set up Kustomize
+        uses: imranismail/setup-kustomize@v2
+        with:
+          kustomize-version: v5.4.1
+
+      - name: Configure kubeconfig (production)
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.PROD_KUBECONFIG }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      # For semver tag pushes, use the tag as the image tag; otherwise SHA.
+      - name: Determine image tag
+        id: image-tag
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "tag=${{ github.ref_name }}" >> $GITHUB_OUTPUT
+          else
+            echo "tag=sha-${{ github.sha }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Update production image tags (Kustomize)
+        working-directory: infrastructure/k8s/overlays/production
+        run: |
+          kustomize edit set image \
+            ghcr.io/payment-platform/auth-service=${{ env.IMAGE_PREFIX }}/auth-service:${{ steps.image-tag.outputs.tag }}
+          kustomize edit set image \
+            ghcr.io/payment-platform/payment-service=${{ env.IMAGE_PREFIX }}/payment-service:${{ steps.image-tag.outputs.tag }}
+
+      - name: Apply Kustomize overlay (production)
+        run: |
+          kubectl apply -k infrastructure/k8s/overlays/production \
+            --server-side \
+            --force-conflicts
+
+      - name: Wait for auth-service rollout
+        run: |
+          kubectl rollout status deployment/auth-service \
+            -n payments --timeout=600s
+
+      - name: Wait for payment-service rollout
+        run: |
+          kubectl rollout status deployment/payment-service \
+            -n payments --timeout=600s
+
+      - name: Verify Prometheus metric is incrementing
+        # WHY: A metric check post-deploy ensures traffic is actually flowing
+        # through the new pods — rollout status only checks pod readiness,
+        # not real traffic.
+        run: |
+          sleep 30   # allow a few scrape cycles
+          PROM="https://prometheus.internal.example.com"
+          RESULT=$(curl -sf "${PROM}/api/v1/query" \
+            --data-urlencode 'query=rate(payment_requests_total[2m])' \
+            -H "Authorization: Bearer ${{ secrets.PROMETHEUS_READ_TOKEN }}" \
+            | jq '.data.result | length')
+          if [ "$RESULT" -eq "0" ]; then
+            echo "::warning::No payment_requests_total metric found — traffic may not be flowing"
+          else
+            echo "✅ Prometheus metric active — $RESULT time-series present"
+          fi
+        continue-on-error: true   # advisory only; don't block on metric absence
+
+      - name: Production deployment summary
+        run: |
+          echo "## 🚀 Production Deployment" >> $GITHUB_STEP_SUMMARY
+          echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Tag   | \`${{ steps.image-tag.outputs.tag }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Commit | \`${{ github.sha }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Actor  | @${{ github.actor }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| URL | https://payments.example.com |" >> $GITHUB_STEP_SUMMARY
+
+      - name: Slack — production deploy success
+        if: success()
+        uses: slackapi/slack-github-action@v1.27.0
+        with:
+          payload: |
+            {
+              "text": "🚀 *Payment Platform* deployed to *production*",
+              "attachments": [{
+                "color": "good",
+                "fields": [
+                  { "title": "Tag",    "value": "${{ steps.image-tag.outputs.tag }}", "short": true },
+                  { "title": "Actor",  "value": "${{ github.actor }}",                "short": true },
+                  { "title": "Commit", "value": "${{ github.sha }}",                  "short": false }
+                ]
+              }]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+      - name: Slack — production deploy failure + rollback
+        if: failure()
+        run: |
+          # Rollback to the previous revision immediately
+          kubectl rollout undo deployment/auth-service -n payments
+          kubectl rollout undo deployment/payment-service -n payments
+          echo "::error::Production deployment failed — rolled back both deployments"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: Notify Slack on failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        with:
+          payload: |
+            {
+              "text": "🔴 *Payment Platform* production deploy *FAILED* — rolled back",
+              "attachments": [{
+                "color": "danger",
+                "fields": [
+                  { "title": "Actor",  "value": "${{ github.actor }}",   "short": true },
+                  { "title": "Commit", "value": "${{ github.sha }}",     "short": false },
+                  { "title": "Run",    "value": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}", "short": false }
+                ]
+              }]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

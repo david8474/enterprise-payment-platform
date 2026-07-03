@@ -1,0 +1,93 @@
+# ── ConfigMap: auth-service ───────────────────────────────────────────────────
+# Non-secret runtime configuration.
+# Secrets (DATABASE_URL, REDIS_URL, JWT_SECRET_KEY) are injected from
+# the auth-service-secrets Secret via envFrom.secretRef (never in ConfigMap).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: auth-service-config
+  namespace: payments
+  labels:
+    app: auth-service
+    app.kubernetes.io/component: config
+data:
+  SERVICE_NAME: "auth-service"
+  ENVIRONMENT: "production"
+  DEBUG: "false"
+  LOG_LEVEL: "INFO"
+  JWT_ALGORITHM: "HS256"
+  JWT_ACCESS_TOKEN_EXPIRE_MINUTES: "15"
+  JWT_REFRESH_TOKEN_EXPIRE_DAYS: "7"
+  PAYMENT_SERVICE_URL: "http://payment-service.payments.svc.cluster.local:8080"
+  ALLOWED_ORIGINS: '["https://app.payment-platform.io"]'
+  OTEL_SERVICE_NAME: "auth-service"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://jaeger-collector.monitoring.svc.cluster.local:4318"
+  UVICORN_WORKERS: "2"
+
+---
+# ── ConfigMap: payment-service ────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: payment-service-config
+  namespace: payments
+  labels:
+    app: payment-service
+    app.kubernetes.io/component: config
+data:
+  SERVICE_NAME: "payment-service"
+  SERVICE_VERSION: "1.0.0"
+  ENVIRONMENT: "production"
+  PORT: "8080"
+  DEBUG: "false"
+  KAFKA_BROKERS: "kafka-headless.payments.svc.cluster.local:9092"
+  KAFKA_TOPIC: "payment-events"
+  OTEL_SERVICE_NAME: "payment-service"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "jaeger-collector.monitoring.svc.cluster.local:4318"
+
+---
+# ── ConfigMap: kong (API Gateway declarative config) ─────────────────────────
+# Mounted as a read-only file into the Kong container.
+# The full Kong routing config is kept in infrastructure/gateway/kong.yaml;
+# this ConfigMap loads it into Kubernetes.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kong-config
+  namespace: payments
+  labels:
+    app: kong
+    app.kubernetes.io/component: config
+data:
+  # The actual kong.yaml content is sourced from infrastructure/gateway/kong.yaml
+  # In CI/CD: kubectl create configmap kong-config --from-file=kong.yaml=./infrastructure/gateway/kong.yaml
+  # Below is a placeholder; the full file is in infrastructure/gateway/kong.yaml
+  kong.yaml: |
+    _format_version: "3.0"
+    _transform: true
+
+---
+# ── ConfigMap: postgres init scripts ─────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-auth-init
+  namespace: payments
+  labels:
+    app: postgres-auth
+    app.kubernetes.io/component: database
+binaryData: {}
+# Actual SQL files are mounted from infrastructure/db/migrations/auth/
+# Use: kubectl create configmap postgres-auth-init --from-file=./infrastructure/db/migrations/auth/
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-payment-init
+  namespace: payments
+  labels:
+    app: postgres-payment
+    app.kubernetes.io/component: database
+binaryData: {}
+# Use: kubectl create configmap postgres-payment-init --from-file=./infrastructure/db/migrations/payment/

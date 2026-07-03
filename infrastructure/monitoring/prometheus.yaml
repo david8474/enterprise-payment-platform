@@ -1,0 +1,214 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Prometheus Configuration — Payment Platform
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHY THIS FILE EXISTS
+# ────────────────────
+# Prometheus is the single source of truth for all numeric operational data.
+# It scrapes the /metrics endpoints of every service and evaluates:
+#   - Alerting rules  → fires to Alertmanager → PagerDuty / Slack
+#   - Recording rules → pre-computed aggregations for fast Grafana queries
+#
+# SCRAPE STRATEGY
+# ───────────────
+# Production uses Kubernetes SD (service discovery) via ServiceMonitor CRDs
+# (see servicemonitors.yaml). This static config is used for:
+#   - Local Docker Compose development
+#   - Fallback if the Prometheus Operator is not installed
+#
+# METRIC NAMING CONVENTION
+# ────────────────────────
+# All custom metrics follow the pattern:
+#   <service>_<noun>_<unit>_total       (counters)
+#   <service>_<noun>_<unit>_seconds     (histograms / summaries)
+#   <service>_<noun>_<state>            (gauges)
+#
+# Payment service emits:
+#   payment_requests_total{method, path, status}
+#   payment_request_duration_seconds{method, path}
+#   payment_created_total{currency, payment_method}
+#   payment_amount_total{currency}          ← sum of payment values
+#   payment_refund_total{currency}
+#   payment_state_transitions_total{from_status, to_status}
+#   payment_idempotency_hits_total
+#
+# Auth service emits:
+#   http_requests_total{method, path, status_code}
+#   http_request_duration_seconds{method, path}
+#   auth_login_total{status}             ← status: success | failure
+#   auth_token_refresh_total{status}
+#   auth_logout_total
+#   auth_lockout_total                   ← account locked out
+#   auth_introspect_total{active}
+#
+# ─────────────────────────────────────────────────────────────────────────────
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+  external_labels:
+    environment: production
+    region: us-east-1
+    platform: payment-platform
+
+# ── Rule files (evaluated every evaluation_interval) ────────────────────────
+rule_files:
+  - "alerts/*.yaml"
+  - "recording_rules/*.yaml"
+
+# ── Alertmanager ─────────────────────────────────────────────────────────────
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+      timeout: 10s
+      api_version: v2
+
+# ── Remote Write (long-term storage via Grafana Mimir or Thanos) ─────────────
+# Uncomment for production long-term retention (>15 days).
+# remote_write:
+#   - url: "http://mimir:9009/api/v1/push"
+#     queue_config:
+#       max_samples_per_send: 10000
+#       max_shards: 30
+#     write_relabel_configs:
+#       - source_labels: [__name__]
+#         regex: "(payment|auth|http)_.*"
+#         action: keep
+
+scrape_configs:
+
+  # ── API Gateway (Kong) ─────────────────────────────────────────────────────
+  # WHY: Kong is the entry point for all traffic. Its metrics expose:
+  #   kong_http_requests_total, kong_upstream_target_health,
+  #   kong_latency_bucket — the only place where total ingress RPS lives.
+  - job_name: api-gateway
+    static_configs:
+      - targets: ["kong:8001"]
+        labels:
+          service: kong
+          tier: gateway
+    metrics_path: /metrics
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+
+  # ── Auth Service (FastAPI / Python) ───────────────────────────────────────
+  # WHY: prometheus_client Counter/Histogram scraped from /metrics.
+  #   Critical signals: auth_login_total{status="failure"} spike = brute force.
+  - job_name: auth-service
+    static_configs:
+      - targets: ["auth-service:8000"]
+        labels:
+          service: auth-service
+          language: python
+          tier: application
+    metrics_path: /metrics
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+
+  # ── Payment Service (Gin / Go) ────────────────────────────────────────────
+  # WHY: Go runtime metrics (goroutines, GC pause, memory) + business metrics.
+  #   payment_created_total{currency="USD"} tracked for financial reconciliation.
+  - job_name: payment-service
+    static_configs:
+      - targets: ["payment-service:8080"]
+        labels:
+          service: payment-service
+          language: go
+          tier: application
+    metrics_path: /metrics
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+
+  # ── PostgreSQL Exporter (auth-db) ─────────────────────────────────────────
+  # WHY: pg_stat_activity exposes query counts, lock waits, transaction age.
+  #   A spike in pg_locks_count = potential deadlock from concurrent payments.
+  - job_name: postgres-auth
+    static_configs:
+      - targets: ["auth-postgres-exporter:9187"]
+        labels:
+          service: auth-db
+          tier: database
+          db: auth
+
+  # ── PostgreSQL Exporter (payment-db) ──────────────────────────────────────
+  - job_name: postgres-payment
+    static_configs:
+      - targets: ["payment-postgres-exporter:9187"]
+        labels:
+          service: payment-db
+          tier: database
+          db: payment
+
+  # ── Redis Exporter ────────────────────────────────────────────────────────
+  # WHY: redis_connected_clients, redis_memory_used_bytes, redis_keyspace_hits.
+  #   Token blacklist key count = redis_db_keys{db="db0"}.
+  - job_name: redis
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+        labels:
+          service: redis
+          tier: cache
+
+  # ── Kafka Exporter ────────────────────────────────────────────────────────
+  # WHY: kafka_consumer_group_lag is the #1 indicator of payment event backlog.
+  - job_name: kafka
+    static_configs:
+      - targets: ["kafka-exporter:9308"]
+        labels:
+          service: kafka
+          tier: messaging
+
+  # ── Kubernetes Node Metrics ───────────────────────────────────────────────
+  # WHY: Node CPU/memory pressure can cause OOMKill before pods report unhealthy.
+  - job_name: kubernetes-nodes
+    kubernetes_sd_configs:
+      - role: node
+    scheme: https
+    tls_config:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      insecure_skip_verify: true
+    bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    relabel_configs:
+      - action: labelmap
+        regex: __meta_kubernetes_node_label_(.+)
+      - target_label: __address__
+        replacement: kubernetes.default.svc:443
+      - source_labels: [__meta_kubernetes_node_name]
+        regex: (.+)
+        target_label: __metrics_path__
+        replacement: /api/v1/nodes/$1/proxy/metrics
+
+  # ── Kubernetes Pods (ServiceMonitor fallback) ─────────────────────────────
+  # WHY: Discovers any pod with annotation prometheus.io/scrape: "true".
+  #   Allows ad-hoc scraping during development without a ServiceMonitor.
+  - job_name: kubernetes-pods
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [payments]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        action: keep
+        regex: "true"
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+        action: replace
+        target_label: __metrics_path__
+        regex: (.+)
+      - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+        action: replace
+        regex: ([^:]+)(?::\d+)?;(\d+)
+        replacement: $1:$2
+        target_label: __address__
+      - action: labelmap
+        regex: __meta_kubernetes_pod_label_(.+)
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_container_name]
+        target_label: container

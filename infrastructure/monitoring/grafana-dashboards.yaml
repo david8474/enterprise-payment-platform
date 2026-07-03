@@ -1,0 +1,788 @@
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# Grafana Dashboard ConfigMaps — Payment Platform
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHY DASHBOARDS ARE PROVISIONED AS CONFIGMAPS
+# ─────────────────────────────────────────────
+# Manual dashboard creation in the Grafana UI is ephemeral — it disappears
+# when the pod restarts. ConfigMap provisioning (via Grafana's sidecar or
+# the dashboards.yaml provisioner) loads dashboards automatically on startup
+# and keeps them in sync with Git. This is GitOps for observability.
+#
+# GRAFANA PROVISIONER SETUP
+# ──────────────────────────
+# Grafana must be configured with:
+#   grafana.ini:
+#     [paths]
+#     provisioning = /etc/grafana/provisioning
+#   provisioning/dashboards/payment-platform.yaml:
+#     - name: 'payment-platform'
+#       folder: 'Payment Platform'
+#       type: file
+#       options:
+#         path: /var/lib/grafana/dashboards
+#
+# The grafana-sc-dashboard sidecar (kiwigrid/k8s-sidecar) watches for
+# ConfigMaps with label `grafana_dashboard: "1"` and writes JSON to disk.
+#
+# DASHBOARDS PROVIDED
+# ───────────────────
+# 1. payment-service-dashboard    — RED metrics, business KPIs, state machine
+# 2. auth-service-dashboard       — Auth flow, security anomalies, token lifecycle
+# 3. platform-slo-dashboard       — Error budget burn rates for both services
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Dashboard 1: Payment Service ─────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-payment-service
+  namespace: payments
+  labels:
+    grafana_dashboard: "1"
+    app.kubernetes.io/part-of: payment-platform
+data:
+  payment-service.json: |
+    {
+      "__inputs": [],
+      "__requires": [
+        { "type": "grafana", "id": "grafana", "name": "Grafana", "version": "10.0.0" },
+        { "type": "datasource", "id": "prometheus", "name": "Prometheus", "version": "1.0.0" }
+      ],
+      "annotations": { "list": [] },
+      "description": "Payment Service — RED metrics, business KPIs, state machine transitions",
+      "editable": false,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 1,
+      "id": null,
+      "links": [],
+      "panels": [
+
+        {
+          "collapsed": false,
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+          "id": 100,
+          "title": "🚦 Service Health",
+          "type": "row"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Request rate (requests/second) for the payment service.",
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "palette-classic" },
+              "custom": { "lineWidth": 2, "fillOpacity": 10 },
+              "unit": "reqps"
+            }
+          },
+          "gridPos": { "h": 8, "w": 8, "x": 0, "y": 1 },
+          "id": 1,
+          "options": { "tooltip": { "mode": "multi" } },
+          "targets": [
+            {
+              "expr": "job:http_requests:rate5m{job=\"payment-service\"}",
+              "legendFormat": "Request Rate",
+              "refId": "A"
+            }
+          ],
+          "title": "Request Rate",
+          "type": "timeseries"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Percentage of requests returning 5xx errors.",
+          "fieldConfig": {
+            "defaults": {
+              "color": { "fixedColor": "red", "mode": "fixed" },
+              "custom": { "lineWidth": 2, "fillOpacity": 20 },
+              "unit": "percentunit",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "yellow", "value": 0.001 },
+                  { "color": "red",    "value": 0.01 }
+                ]
+              }
+            }
+          },
+          "gridPos": { "h": 8, "w": 8, "x": 8, "y": 1 },
+          "id": 2,
+          "targets": [
+            {
+              "expr": "job:http_error_ratio:rate5m{job=\"payment-service\"}",
+              "legendFormat": "Error Rate",
+              "refId": "A"
+            }
+          ],
+          "title": "Error Rate",
+          "type": "timeseries"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "P50, P95, P99 latency for the payment service.",
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "palette-classic" },
+              "custom": { "lineWidth": 2 },
+              "unit": "s"
+            }
+          },
+          "gridPos": { "h": 8, "w": 8, "x": 16, "y": 1 },
+          "id": 3,
+          "targets": [
+            {
+              "expr": "job:http_request_duration_seconds:p50{job=\"payment-service\"}",
+              "legendFormat": "P50",
+              "refId": "A"
+            },
+            {
+              "expr": "job:http_request_duration_seconds:p95{job=\"payment-service\"}",
+              "legendFormat": "P95",
+              "refId": "B"
+            },
+            {
+              "expr": "job:http_request_duration_seconds:p99{job=\"payment-service\"}",
+              "legendFormat": "P99",
+              "refId": "C"
+            }
+          ],
+          "title": "Latency Percentiles",
+          "type": "timeseries"
+        },
+
+        {
+          "collapsed": false,
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 9 },
+          "id": 101,
+          "title": "💳 Business KPIs",
+          "type": "row"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Payment creation rate per second, split by currency.",
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "palette-classic" },
+              "custom": { "lineWidth": 2, "fillOpacity": 8 },
+              "unit": "reqps"
+            }
+          },
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 10 },
+          "id": 4,
+          "targets": [
+            {
+              "expr": "sum by (currency) (platform:payment_created:rate5m)",
+              "legendFormat": "{{currency}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Payment Throughput by Currency",
+          "type": "timeseries"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Sum of payment amounts processed per second.",
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "palette-classic" },
+              "custom": { "lineWidth": 2 },
+              "unit": "currencyUSD"
+            }
+          },
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 10 },
+          "id": 5,
+          "targets": [
+            {
+              "expr": "sum by (currency) (platform:payment_volume:rate5m)",
+              "legendFormat": "Volume {{currency}}/s",
+              "refId": "A"
+            }
+          ],
+          "title": "Payment Volume (USD/s)",
+          "type": "timeseries"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Refund rate as a percentage of total payment volume. > 5% = investigate.",
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "thresholds" },
+              "unit": "percentunit",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green",  "value": null },
+                  { "color": "yellow", "value": 0.02 },
+                  { "color": "red",    "value": 0.05 }
+                ]
+              },
+              "min": 0, "max": 0.2
+            }
+          },
+          "gridPos": { "h": 4, "w": 6, "x": 0, "y": 18 },
+          "id": 6,
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "orientation": "auto", "showThresholdLabels": false, "showThresholdMarkers": true },
+          "targets": [
+            {
+              "expr": "platform:refund_ratio:rate5m",
+              "legendFormat": "Refund Ratio",
+              "refId": "A"
+            }
+          ],
+          "title": "Refund Rate",
+          "type": "gauge"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Fraction of requests hitting an existing idempotency key. > 50% means clients are looping.",
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "thresholds" },
+              "unit": "percentunit",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green",  "value": null },
+                  { "color": "yellow", "value": 0.1 },
+                  { "color": "red",    "value": 0.5 }
+                ]
+              },
+              "min": 0, "max": 1.0
+            }
+          },
+          "gridPos": { "h": 4, "w": 6, "x": 6, "y": 18 },
+          "id": 7,
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "orientation": "auto", "showThresholdLabels": false },
+          "targets": [
+            {
+              "expr": "platform:idempotency_hit_ratio:rate5m",
+              "refId": "A"
+            }
+          ],
+          "title": "Idempotency Hit Rate",
+          "type": "gauge"
+        },
+
+        {
+          "collapsed": false,
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 },
+          "id": 102,
+          "title": "🗄️ Infrastructure",
+          "type": "row"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "PostgreSQL connection pool utilization. > 80% = saturation risk.",
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "thresholds" },
+              "unit": "percentunit",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green",  "value": null },
+                  { "color": "yellow", "value": 0.6 },
+                  { "color": "red",    "value": 0.8 }
+                ]
+              },
+              "min": 0, "max": 1.0
+            }
+          },
+          "gridPos": { "h": 4, "w": 6, "x": 0, "y": 23 },
+          "id": 8,
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] } },
+          "targets": [
+            {
+              "expr": "platform:postgres_connection_utilization",
+              "refId": "A"
+            }
+          ],
+          "title": "Postgres Connection Utilization",
+          "type": "gauge"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Kafka consumer lag for the payment-notification consumer group.",
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "palette-classic" },
+              "custom": { "lineWidth": 2, "fillOpacity": 8 },
+              "unit": "short"
+            }
+          },
+          "gridPos": { "h": 8, "w": 12, "x": 6, "y": 23 },
+          "id": 9,
+          "targets": [
+            {
+              "expr": "platform:kafka_consumer_lag:sum{consumergroup=\"payment-notification-group\"}",
+              "legendFormat": "Consumer Lag — {{topic}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Kafka Consumer Lag",
+          "type": "timeseries"
+        }
+
+      ],
+      "refresh": "30s",
+      "schemaVersion": 38,
+      "tags": ["payment-platform", "payment-service"],
+      "templating": {
+        "list": [
+          {
+            "current": {},
+            "hide": 0,
+            "includeAll": false,
+            "name": "datasource",
+            "options": [],
+            "query": "prometheus",
+            "refresh": 1,
+            "type": "datasource",
+            "label": "Prometheus"
+          }
+        ]
+      },
+      "time": { "from": "now-1h", "to": "now" },
+      "timepicker": {},
+      "timezone": "browser",
+      "title": "Payment Service",
+      "uid": "payment-service-v1",
+      "version": 1
+    }
+
+---
+# ── Dashboard 2: Auth Service ─────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-auth-service
+  namespace: payments
+  labels:
+    grafana_dashboard: "1"
+    app.kubernetes.io/part-of: payment-platform
+data:
+  auth-service.json: |
+    {
+      "__requires": [
+        { "type": "grafana", "id": "grafana", "name": "Grafana", "version": "10.0.0" },
+        { "type": "datasource", "id": "prometheus", "name": "Prometheus", "version": "1.0.0" }
+      ],
+      "description": "Auth Service — authentication flows, security anomalies, token lifecycle",
+      "editable": false,
+      "graphTooltip": 1,
+      "id": null,
+      "panels": [
+
+        {
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+          "id": 100,
+          "title": "🚦 Service Health",
+          "type": "row"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "fieldConfig": {
+            "defaults": { "color": { "mode": "palette-classic" }, "custom": { "lineWidth": 2, "fillOpacity": 10 }, "unit": "reqps" }
+          },
+          "gridPos": { "h": 8, "w": 8, "x": 0, "y": 1 },
+          "id": 1,
+          "targets": [
+            { "expr": "job:http_requests:rate5m{job=\"auth-service\"}", "legendFormat": "Request Rate", "refId": "A" }
+          ],
+          "title": "Request Rate",
+          "type": "timeseries"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "fieldConfig": {
+            "defaults": { "color": { "fixedColor": "red", "mode": "fixed" }, "custom": { "lineWidth": 2, "fillOpacity": 20 }, "unit": "percentunit" }
+          },
+          "gridPos": { "h": 8, "w": 8, "x": 8, "y": 1 },
+          "id": 2,
+          "targets": [
+            { "expr": "job:http_error_ratio:rate5m{job=\"auth-service\"}", "legendFormat": "Error Rate", "refId": "A" }
+          ],
+          "title": "Error Rate",
+          "type": "timeseries"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "fieldConfig": {
+            "defaults": { "color": { "mode": "palette-classic" }, "custom": { "lineWidth": 2 }, "unit": "s" }
+          },
+          "gridPos": { "h": 8, "w": 8, "x": 16, "y": 1 },
+          "id": 3,
+          "targets": [
+            { "expr": "job:http_request_duration_seconds:p95{job=\"auth-service\"}", "legendFormat": "P95", "refId": "A" },
+            { "expr": "job:http_request_duration_seconds:p99{job=\"auth-service\"}", "legendFormat": "P99", "refId": "B" }
+          ],
+          "title": "Latency P95/P99",
+          "type": "timeseries"
+        },
+
+        {
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 9 },
+          "id": 101,
+          "title": "🔐 Authentication Flows",
+          "type": "row"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Login success vs failure rate. Failure spike = brute force or outage.",
+          "fieldConfig": {
+            "defaults": { "color": { "mode": "palette-classic" }, "custom": { "lineWidth": 2 }, "unit": "reqps" }
+          },
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 10 },
+          "id": 4,
+          "targets": [
+            { "expr": "sum(rate(auth_login_total{status=\"success\"}[5m]))", "legendFormat": "Success", "refId": "A" },
+            { "expr": "sum(rate(auth_login_total{status=\"failure\"}[5m]))", "legendFormat": "Failure", "refId": "B" }
+          ],
+          "title": "Login Rate (success vs failure)",
+          "type": "timeseries"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Account lockout events — > 2/s = possible distributed attack.",
+          "fieldConfig": {
+            "defaults": { "color": { "fixedColor": "orange", "mode": "fixed" }, "custom": { "lineWidth": 2, "fillOpacity": 20 }, "unit": "reqps" }
+          },
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 10 },
+          "id": 5,
+          "targets": [
+            { "expr": "platform:auth_lockout:rate5m", "legendFormat": "Lockouts/s", "refId": "A" }
+          ],
+          "title": "Account Lockout Rate",
+          "type": "timeseries"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Token refresh rate — baseline for refresh token infrastructure capacity.",
+          "fieldConfig": {
+            "defaults": { "color": { "mode": "palette-classic" }, "custom": { "lineWidth": 2 }, "unit": "reqps" }
+          },
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 18 },
+          "id": 6,
+          "targets": [
+            { "expr": "platform:auth_refresh:rate5m", "legendFormat": "Refresh Rate", "refId": "A" }
+          ],
+          "title": "Token Refresh Rate",
+          "type": "timeseries"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Redis memory utilization. > 90% = token blacklist eviction risk.",
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "thresholds" },
+              "unit": "percentunit",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "yellow", "value": 0.7 },
+                  { "color": "red", "value": 0.9 }
+                ]
+              },
+              "min": 0, "max": 1.0
+            }
+          },
+          "gridPos": { "h": 4, "w": 6, "x": 12, "y": 18 },
+          "id": 7,
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] } },
+          "targets": [
+            { "expr": "platform:redis_memory_utilization", "refId": "A" }
+          ],
+          "title": "Redis Memory Utilization",
+          "type": "gauge"
+        }
+
+      ],
+      "refresh": "30s",
+      "schemaVersion": 38,
+      "tags": ["payment-platform", "auth-service"],
+      "templating": {
+        "list": [
+          {
+            "current": {},
+            "hide": 0,
+            "includeAll": false,
+            "name": "datasource",
+            "options": [],
+            "query": "prometheus",
+            "refresh": 1,
+            "type": "datasource",
+            "label": "Prometheus"
+          }
+        ]
+      },
+      "time": { "from": "now-1h", "to": "now" },
+      "timezone": "browser",
+      "title": "Auth Service",
+      "uid": "auth-service-v1",
+      "version": 1
+    }
+
+---
+# ── Dashboard 3: Platform SLO / Error Budget ──────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-slo
+  namespace: payments
+  labels:
+    grafana_dashboard: "1"
+    app.kubernetes.io/part-of: payment-platform
+data:
+  platform-slo.json: |
+    {
+      "__requires": [
+        { "type": "grafana", "id": "grafana", "name": "Grafana", "version": "10.0.0" },
+        { "type": "datasource", "id": "prometheus", "name": "Prometheus", "version": "1.0.0" }
+      ],
+      "description": "SLO Error Budget Burn Rate — Payment and Auth services (99.9% availability target)",
+      "editable": false,
+      "graphTooltip": 1,
+      "id": null,
+      "panels": [
+
+        {
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+          "id": 100,
+          "title": "💳 Payment Service SLO (99.9% / 30-day)",
+          "type": "row"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Burn rate > 14 = error budget exhausted in < 2 days. Page immediately.",
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "thresholds" },
+              "unit": "short",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green",  "value": null },
+                  { "color": "yellow", "value": 6 },
+                  { "color": "red",    "value": 14 }
+                ]
+              },
+              "min": 0, "max": 20
+            }
+          },
+          "gridPos": { "h": 5, "w": 6, "x": 0, "y": 1 },
+          "id": 1,
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "orientation": "auto" },
+          "targets": [
+            { "expr": "payment_service:slo_burn_rate:1h", "legendFormat": "1h burn rate", "refId": "A" }
+          ],
+          "title": "Payment — Burn Rate (1h)",
+          "type": "gauge"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "thresholds" },
+              "unit": "short",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green",  "value": null },
+                  { "color": "yellow", "value": 6 },
+                  { "color": "red",    "value": 14 }
+                ]
+              },
+              "min": 0, "max": 20
+            }
+          },
+          "gridPos": { "h": 5, "w": 6, "x": 6, "y": 1 },
+          "id": 2,
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] } },
+          "targets": [
+            { "expr": "payment_service:slo_burn_rate:6h", "legendFormat": "6h burn rate", "refId": "A" }
+          ],
+          "title": "Payment — Burn Rate (6h)",
+          "type": "gauge"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Remaining error budget for the current 30-day window. 100% = full budget.",
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "thresholds" },
+              "unit": "percentunit",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "red",    "value": null },
+                  { "color": "yellow", "value": 0.25 },
+                  { "color": "green",  "value": 0.5 }
+                ]
+              },
+              "min": 0, "max": 1.0
+            }
+          },
+          "gridPos": { "h": 5, "w": 6, "x": 12, "y": 1 },
+          "id": 3,
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] } },
+          "targets": [
+            {
+              "expr": "1 - (sum_over_time(payment_service:slo_error_rate:1h[30d]) / (30 * 24))",
+              "legendFormat": "Remaining Budget",
+              "refId": "A"
+            }
+          ],
+          "title": "Payment — Remaining Error Budget (30d)",
+          "type": "gauge"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "description": "Burn rate over time. Red zone > 14 = alert firing.",
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "palette-classic" },
+              "custom": { "lineWidth": 2 },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "transparent", "value": null },
+                  { "color": "red", "value": 14 }
+                ]
+              }
+            }
+          },
+          "gridPos": { "h": 8, "w": 24, "x": 0, "y": 6 },
+          "id": 4,
+          "targets": [
+            { "expr": "payment_service:slo_burn_rate:1h", "legendFormat": "1h window", "refId": "A" },
+            { "expr": "payment_service:slo_burn_rate:6h", "legendFormat": "6h window", "refId": "B" }
+          ],
+          "title": "Payment Service — SLO Burn Rate History",
+          "type": "timeseries"
+        },
+
+        {
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 },
+          "id": 101,
+          "title": "🔐 Auth Service SLO (99.9% / 30-day)",
+          "type": "row"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "thresholds" },
+              "unit": "short",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "yellow", "value": 6 },
+                  { "color": "red", "value": 14 }
+                ]
+              },
+              "min": 0, "max": 20
+            }
+          },
+          "gridPos": { "h": 5, "w": 6, "x": 0, "y": 15 },
+          "id": 5,
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] } },
+          "targets": [
+            { "expr": "auth_service:slo_burn_rate:1h", "refId": "A" }
+          ],
+          "title": "Auth — Burn Rate (1h)",
+          "type": "gauge"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "thresholds" },
+              "unit": "short",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "yellow", "value": 6 },
+                  { "color": "red", "value": 14 }
+                ]
+              },
+              "min": 0, "max": 20
+            }
+          },
+          "gridPos": { "h": 5, "w": 6, "x": 6, "y": 15 },
+          "id": 6,
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] } },
+          "targets": [
+            { "expr": "auth_service:slo_burn_rate:6h", "refId": "A" }
+          ],
+          "title": "Auth — Burn Rate (6h)",
+          "type": "gauge"
+        },
+
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "palette-classic" },
+              "custom": { "lineWidth": 2 }
+            }
+          },
+          "gridPos": { "h": 8, "w": 24, "x": 0, "y": 20 },
+          "id": 7,
+          "targets": [
+            { "expr": "auth_service:slo_burn_rate:1h", "legendFormat": "1h window", "refId": "A" },
+            { "expr": "auth_service:slo_burn_rate:6h", "legendFormat": "6h window", "refId": "B" }
+          ],
+          "title": "Auth Service — SLO Burn Rate History",
+          "type": "timeseries"
+        }
+
+      ],
+      "refresh": "1m",
+      "schemaVersion": 38,
+      "tags": ["payment-platform", "slo", "error-budget"],
+      "templating": {
+        "list": [
+          {
+            "current": {},
+            "hide": 0,
+            "name": "datasource",
+            "query": "prometheus",
+            "refresh": 1,
+            "type": "datasource",
+            "label": "Prometheus"
+          }
+        ]
+      },
+      "time": { "from": "now-24h", "to": "now" },
+      "timezone": "browser",
+      "title": "Platform SLO — Error Budget",
+      "uid": "platform-slo-v1",
+      "version": 1
+    }

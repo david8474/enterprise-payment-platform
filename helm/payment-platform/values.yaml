@@ -1,0 +1,125 @@
+# Helm Values: Production
+# Override individual values with: helm install ... -f values.yaml -f values.prod.yaml
+
+global:
+  image:
+    registry: ghcr.io/payment-platform
+    pullPolicy: Always
+  namespace: payments
+
+# ── Auth Service ──────────────────────────────────────────────────────
+authService:
+  enabled: true
+  replicaCount: 3
+  image:
+    name: auth-service
+    tag: "1.0.0"
+  service:
+    port: 8000
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  # Secrets reference K8s Secret (populated by Vault Agent or external-secrets-operator)
+  secrets:
+    existingSecret: auth-service-secrets
+
+# ── Payment Service ───────────────────────────────────────────────────
+paymentService:
+  enabled: true
+  replicaCount: 3
+  image:
+    name: payment-service
+    tag: "1.0.0"
+  service:
+    port: 8080
+  resources:
+    requests:
+      cpu: "200m"
+      memory: "64Mi"
+    limits:
+      cpu: "1000m"
+      memory: "256Mi"
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 60
+  env:
+    kafkaBrokers: "kafka-headless:9092"
+    kafkaTopic: "payment-events"
+  secrets:
+    existingSecret: payment-service-secrets
+
+# ── PostgreSQL: Auth ──────────────────────────────────────────────────
+postgres-auth:
+  enabled: true
+  auth:
+    database: auth_db
+    existingSecret: postgres-auth-credentials
+  primary:
+    resources:
+      requests:
+        cpu: "250m"
+        memory: "256Mi"
+    persistence:
+      enabled: true
+      size: 20Gi
+      storageClass: gp3  # AWS GP3 EBS — 3x IOPS over GP2 at same price
+
+# ── PostgreSQL: Payment ───────────────────────────────────────────────
+postgres-payment:
+  enabled: true
+  auth:
+    database: payment_db
+    existingSecret: postgres-payment-credentials
+  primary:
+    resources:
+      requests:
+        cpu: "500m"
+        memory: "512Mi"
+    persistence:
+      enabled: true
+      size: 100Gi
+      storageClass: gp3
+
+# ── Redis ─────────────────────────────────────────────────────────────
+redis:
+  enabled: true
+  auth:
+    existingSecret: redis-credentials
+  master:
+    resources:
+      requests:
+        cpu: "100m"
+        memory: "128Mi"
+    persistence:
+      enabled: true
+      size: 5Gi
+
+# ── Kafka ─────────────────────────────────────────────────────────────
+kafka:
+  enabled: true
+  replicaCount: 3
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1Gi"
+  persistence:
+    enabled: true
+    size: 50Gi
+
+# ── Monitoring ────────────────────────────────────────────────────────
+monitoring:
+  serviceMonitor:
+    enabled: true   # Requires Prometheus Operator CRD
+  dashboards:
+    enabled: true   # Grafana sidecar auto-loads ConfigMap dashboards

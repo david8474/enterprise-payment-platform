@@ -1,0 +1,40 @@
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+pydantic==2.9.2
+pydantic-settings==2.5.2
+
+# Database
+sqlalchemy[asyncio]==2.0.36
+asyncpg==0.29.0
+alembic==1.13.3
+
+# Cache
+redis[asyncio]==5.1.1
+
+# Auth
+python-jose[cryptography]==3.3.0
+bcrypt==4.2.0
+
+# HTTP client (payment gateway proxy)
+httpx==0.27.2
+
+# Resilience
+tenacity==9.0.0
+pybreaker==1.1.0
+
+# OTel httpx auto-instrumentation (traceparent injection)
+opentelemetry-instrumentation-httpx==0.48b0
+
+# Logging
+structlog==24.4.0
+
+# Metrics
+prometheus-client==0.21.0
+
+# Tracing
+opentelemetry-sdk==1.27.0
+opentelemetry-instrumentation-fastapi==0.48b0
+opentelemetry-exporter-otlp==1.27.0
+
+# ── Dev / test ────────────────────────────────────────────────────────
+# Install with: pip install -r requirements-dev.txt

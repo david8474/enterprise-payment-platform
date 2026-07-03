@@ -1,0 +1,218 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Alertmanager Configuration — Payment Platform
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHY ALERTMANAGER EXISTS (separate from Prometheus)
+# ───────────────────────────────────────────────────
+# Prometheus evaluates rules and fires alerts to Alertmanager.
+# Alertmanager's job is to:
+#   1. ROUTE — send different alerts to different channels (PagerDuty vs Slack).
+#   2. GROUP — batch related alerts into a single notification (avoid storm).
+#   3. INHIBIT — suppress child alerts when a parent alert is firing.
+#      (e.g. suppress PaymentHighLatency when PostgresDown is already firing)
+#   4. SILENCE — allow on-call to mute specific alerts during maintenance.
+#   5. DEDUPLICATE — don't re-notify the same alert every 15s.
+#
+# ROUTING TREE
+# ────────────
+#  root receiver: slack-warnings (all alerts default to Slack)
+#    ├── severity=critical AND team=payments  → pagerduty-payments + slack-critical
+#    ├── severity=critical AND team=platform  → pagerduty-platform + slack-critical
+#    ├── severity=critical AND team=security  → pagerduty-platform + slack-security
+#    └── severity=warning                     → slack-warnings
+#
+# SECRETS
+# ───────
+# Real webhook URLs are injected via Kubernetes Secrets (see secrets-template.yaml).
+# The placeholders below are template variables resolved by the Vault Agent injector.
+# ─────────────────────────────────────────────────────────────────────────────
+
+global:
+  # Default time before resolving an alert that has stopped firing.
+  resolve_timeout: 5m
+
+  # Slack API defaults (overridable per receiver).
+  slack_api_url_file: /etc/alertmanager/secrets/slack-webhook-url
+
+  # PagerDuty defaults
+  pagerduty_url: "https://events.pagerduty.com/v2/enqueue"
+
+  # SMTP (email) for daily digest — not used for paging.
+  smtp_smarthost: "smtp.sendgrid.net:587"
+  smtp_from: "alerts@payments.example.com"
+  smtp_auth_username: "apikey"
+  smtp_auth_password_file: /etc/alertmanager/secrets/sendgrid-api-key
+
+templates:
+  - /etc/alertmanager/templates/*.tmpl
+
+# ── Routing Tree ────────────────────────────────────────────────────────────
+route:
+  # Default receiver if no child route matches.
+  receiver: slack-warnings
+
+  # Group alerts by alertname + team + environment.
+  # Why: avoids a separate notification for every pod restart in a bad deploy.
+  group_by: [alertname, team, environment]
+
+  # Wait up to 30s to collect related alerts before sending the first notification.
+  group_wait: 30s
+
+  # For ongoing incidents: re-notify every 4 hours if still firing.
+  group_interval: 5m
+  repeat_interval: 4h
+
+  routes:
+
+    # ── Critical alerts — payments team ──────────────────────────────────
+    - match:
+        severity: critical
+        team: payments
+      receiver: pagerduty-payments
+      continue: true    # also send to Slack critical channel
+
+    - match:
+        severity: critical
+        team: payments
+      receiver: slack-critical
+      group_wait: 10s
+      repeat_interval: 1h
+
+    # ── Critical alerts — platform team ──────────────────────────────────
+    - match:
+        severity: critical
+        team: platform
+      receiver: pagerduty-platform
+      continue: true
+
+    - match:
+        severity: critical
+        team: platform
+      receiver: slack-critical
+      group_wait: 10s
+      repeat_interval: 1h
+
+    # ── Security alerts — always page and notify security channel ─────────
+    - match:
+        team: security
+      receiver: pagerduty-platform
+      continue: true
+
+    - match:
+        team: security
+      receiver: slack-security
+      group_wait: 0s    # immediate notification for security events
+      repeat_interval: 30m
+
+    # ── SLO burn rate alerts — same as critical ───────────────────────────
+    - match:
+        slo: availability
+        severity: critical
+      receiver: pagerduty-payments
+      continue: true
+
+    # ── Warning alerts — Slack only ───────────────────────────────────────
+    - match:
+        severity: warning
+      receiver: slack-warnings
+      repeat_interval: 8h
+
+# ── Inhibition Rules ────────────────────────────────────────────────────────
+# WHY: When a database is down, every downstream service will also alert.
+# Inhibition suppresses the downstream alerts so the on-call engineer
+# sees ONE root cause instead of 20 symptoms.
+inhibit_rules:
+
+  # If PostgreSQL payment-db is down, suppress payment latency/throughput alerts.
+  - source_match:
+      alertname: PostgresPaymentDown
+    target_match_re:
+      alertname: "(PaymentHighLatencyP95|PaymentHighLatencyP99|PaymentThroughputZero|PaymentProcessingBacklog)"
+    equal: [environment]
+
+  # If PostgreSQL auth-db is down, suppress auth latency alerts.
+  - source_match:
+      alertname: PostgresAuthDown
+    target_match_re:
+      alertname: "(AuthHighLatencyP95|AuthServiceErrorBudgetBurnFast)"
+    equal: [environment]
+
+  # If Redis is down, suppress auth blacklist-related alerts.
+  - source_match:
+      alertname: RedisDown
+    target_match_re:
+      alertname: "(AuthServiceErrorBudgetBurnFast|AuthServiceErrorBudgetBurnSlow)"
+    equal: [environment]
+
+  # Suppress warning when critical is firing for same alert group.
+  - source_match:
+      severity: critical
+    target_match:
+      severity: warning
+    equal: [alertname, team]
+
+# ── Receivers ────────────────────────────────────────────────────────────────
+receivers:
+
+  # ── Slack: Critical channel ──────────────────────────────────────────────
+  # WHY: On-call engineer needs context immediately — include runbook, value,
+  # and a deep-link to the Grafana dashboard for the specific service.
+  - name: slack-critical
+    slack_configs:
+      - channel: "#payments-critical"
+        send_resolved: true
+        title: '{{ template "slack.payment.title" . }}'
+        text: '{{ template "slack.payment.text" . }}'
+        color: '{{ if eq .Status "firing" }}danger{{ else }}good{{ end }}'
+        actions:
+          - type: button
+            text: "📊 Dashboard"
+            url: '{{ (index .Alerts 0).Annotations.dashboard_url }}'
+          - type: button
+            text: "📖 Runbook"
+            url: '{{ (index .Alerts 0).Annotations.runbook_url }}'
+
+  # ── Slack: Warnings channel ──────────────────────────────────────────────
+  - name: slack-warnings
+    slack_configs:
+      - channel: "#payments-alerts"
+        send_resolved: true
+        title: '{{ template "slack.payment.title" . }}'
+        text: '{{ template "slack.payment.text" . }}'
+        color: '{{ if eq .Status "firing" }}warning{{ else }}good{{ end }}'
+
+  # ── Slack: Security channel ──────────────────────────────────────────────
+  - name: slack-security
+    slack_configs:
+      - channel: "#security-alerts"
+        send_resolved: true
+        title: "🔐 Security Alert: {{ .GroupLabels.alertname }}"
+        text: '{{ range .Alerts }}{{ .Annotations.description }}{{ end }}'
+        color: danger
+
+  # ── PagerDuty: Payments on-call ──────────────────────────────────────────
+  # WHY: PagerDuty manages escalation policies, on-call rotations, and
+  # acknowledgement tracking. Slack alone is insufficient for SLAs.
+  - name: pagerduty-payments
+    pagerduty_configs:
+      - routing_key_file: /etc/alertmanager/secrets/pagerduty-payments-key
+        severity: '{{ if eq .CommonLabels.severity "critical" }}critical{{ else }}warning{{ end }}'
+        description: '{{ template "pagerduty.payment.description" . }}'
+        details:
+          firing:      '{{ .Alerts.Firing | len }}'
+          resolved:    '{{ .Alerts.Resolved | len }}'
+          runbook_url: '{{ (index .Alerts 0).Annotations.runbook_url }}'
+          environment: '{{ .CommonLabels.environment }}'
+        links:
+          - href: '{{ (index .Alerts 0).Annotations.dashboard_url }}'
+            text: "Grafana Dashboard"
+
+  # ── PagerDuty: Platform on-call ──────────────────────────────────────────
+  - name: pagerduty-platform
+    pagerduty_configs:
+      - routing_key_file: /etc/alertmanager/secrets/pagerduty-platform-key
+        severity: '{{ if eq .CommonLabels.severity "critical" }}critical{{ else }}warning{{ end }}'
+        description: '{{ template "pagerduty.payment.description" . }}'
+        details:
+          firing:      '{{ .Alerts.Firing | len }}'
+          runbook_url: '{{ (index .Alerts 0).Annotations.runbook_url }}'

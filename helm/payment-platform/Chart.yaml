@@ -1,0 +1,30 @@
+# Helm Chart: payment-platform umbrella chart
+# Helm is used because it templates Kubernetes YAML, avoiding copy-paste
+# between environments (dev/staging/prod values differ; templates stay DRY).
+
+apiVersion: v2
+name: payment-platform
+description: Enterprise cloud-native payment platform
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+
+dependencies:
+  - name: postgresql
+    version: "15.5.31"
+    repository: https://charts.bitnami.com/bitnami
+    alias: postgres-auth
+    condition: postgres-auth.enabled
+  - name: postgresql
+    version: "15.5.31"
+    repository: https://charts.bitnami.com/bitnami
+    alias: postgres-payment
+    condition: postgres-payment.enabled
+  - name: redis
+    version: "19.6.4"
+    repository: https://charts.bitnami.com/bitnami
+    condition: redis.enabled
+  - name: kafka
+    version: "30.1.4"
+    repository: https://charts.bitnami.com/bitnami
+    condition: kafka.enabled

@@ -1,0 +1,139 @@
+# ── Ingress: NGINX Ingress Controller ────────────────────────────────────────
+# Routes external HTTPS traffic to Kong API Gateway.
+# Kong then routes to individual microservices.
+# TLS terminated at Ingress → Kong proxy → services (HTTP within cluster).
+#
+# Certificate managed by cert-manager (Let's Encrypt or internal CA).
+# Annotations support NGINX Ingress Controller >= 1.10.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: payment-platform-ingress
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: ingress
+    app.kubernetes.io/component: networking
+    app.kubernetes.io/part-of: payment-platform
+  annotations:
+    # ── TLS ────────────────────────────────────────────────────────────
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+
+    # ── HSTS (HTTP Strict Transport Security) ──────────────────────────
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      more_set_headers "Strict-Transport-Security: max-age=31536000; includeSubDomains; preload";
+      more_set_headers "X-Content-Type-Options: nosniff";
+      more_set_headers "X-Frame-Options: DENY";
+      more_set_headers "Referrer-Policy: strict-origin-when-cross-origin";
+
+    # ── Rate Limiting ───────────────────────────────────────────────────
+    # Global limit: 200 req/min per IP across all paths
+    nginx.ingress.kubernetes.io/limit-connections: "20"
+    nginx.ingress.kubernetes.io/limit-rps: "50"
+    nginx.ingress.kubernetes.io/limit-rpm: "200"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "2"
+
+    # ── Proxy Settings ─────────────────────────────────────────────────
+    nginx.ingress.kubernetes.io/proxy-body-size: "1m"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "5"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-buffer-size: "8k"
+
+    # ── Backend protocol ───────────────────────────────────────────────
+    nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
+
+    # ── CORS ───────────────────────────────────────────────────────────
+    nginx.ingress.kubernetes.io/enable-cors: "true"
+    nginx.ingress.kubernetes.io/cors-allow-origin: "https://app.payment-platform.io"
+    nginx.ingress.kubernetes.io/cors-allow-methods: "GET, POST, PUT, DELETE, OPTIONS"
+    nginx.ingress.kubernetes.io/cors-allow-headers: "Authorization, Content-Type, X-Request-ID, X-Idempotency-Key"
+
+    # ── Upstream keepalive ─────────────────────────────────────────────
+    nginx.ingress.kubernetes.io/upstream-keepalive-connections: "32"
+    nginx.ingress.kubernetes.io/upstream-keepalive-timeout: "60"
+
+spec:
+  ingressClassName: nginx
+
+  # ── TLS ──────────────────────────────────────────────────────────────
+  tls:
+    - hosts:
+        - api.payment-platform.io
+      secretName: payment-platform-tls   # created by cert-manager
+
+  # ── Routing Rules ─────────────────────────────────────────────────────
+  rules:
+    - host: api.payment-platform.io
+      http:
+        paths:
+          # All traffic → Kong Gateway (Kong handles internal routing)
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: kong-proxy
+                port:
+                  name: http
+
+---
+# ── Internal Ingress: Admin/Ops paths (separate Ingress, restricted access) ───
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: payment-platform-internal-ingress
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: internal-ingress
+    app.kubernetes.io/component: networking
+  annotations:
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    # Whitelist internal CIDR (office/VPN) — no public access to admin endpoints
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    nginx.ingress.kubernetes.io/auth-type: basic
+    nginx.ingress.kubernetes.io/auth-secret: admin-basic-auth
+    nginx.ingress.kubernetes.io/auth-realm: "Payment Platform Admin"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - admin.payment-platform.io
+      secretName: payment-platform-admin-tls
+  rules:
+    - host: admin.payment-platform.io
+      http:
+        paths:
+          # Prometheus
+          - path: /prometheus
+            pathType: Prefix
+            backend:
+              service:
+                name: prometheus
+                port:
+                  number: 9090
+          # Grafana
+          - path: /grafana
+            pathType: Prefix
+            backend:
+              service:
+                name: grafana
+                port:
+                  number: 3000
+          # Jaeger UI
+          - path: /jaeger
+            pathType: Prefix
+            backend:
+              service:
+                name: jaeger-query
+                port:
+                  number: 16686
+          # Kong Admin API (DB-less config reload)
+          - path: /kong-admin
+            pathType: Prefix
+            backend:
+              service:
+                name: kong-admin
+                port:
+                  number: 8001

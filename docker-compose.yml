@@ -1,0 +1,526 @@
+# docker-compose.yml — Complete Production-Mirror Local Stack
+# ─────────────────────────────────────────────────────────────────────
+# PROFILES:
+#   (none)       — core services only: app + databases + redis
+#   --profile infra  — + Kafka + Zookeeper
+#   --profile obs    — + Prometheus + Grafana + Loki + Promtail + Jaeger
+#   --profile tools  — + Kafka UI + PgAdmin
+#   --profile full   — everything
+#
+# Quick start:
+#   cp .env.example .env && docker compose up -d
+#   docker compose --profile obs up -d  (add observability stack)
+#
+# Production differences:
+#   - No port exposure for internal services (Postgres, Redis, Kafka)
+#   - Vault injects secrets; here we use .env file
+#   - Replicas managed by K8s; here docker compose scales manually
+
+version: "3.9"
+
+# ── Shared network ────────────────────────────────────────────────────
+networks:
+  payment_network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+# ── Named volumes ─────────────────────────────────────────────────────
+volumes:
+  postgres_auth_data:
+    driver: local
+  postgres_payment_data:
+    driver: local
+  redis_data:
+    driver: local
+  kafka_data:
+    driver: local
+  zookeeper_data:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+  loki_data:
+    driver: local
+  jaeger_data:
+    driver: local
+
+# ── Reusable fragments ────────────────────────────────────────────────
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-restart: &restart-policy
+  restart: unless-stopped
+
+x-healthcheck-defaults: &hc-defaults
+  interval: 10s
+  timeout: 5s
+  retries: 5
+  start_period: 20s
+
+services:
+
+  # ════════════════════════════════════════════════════════════════════
+  # INFRASTRUCTURE: Databases & Message Queue
+  # ════════════════════════════════════════════════════════════════════
+
+  # ── PostgreSQL: Auth DB ───────────────────────────────────────────────
+  postgres-auth:
+    image: postgres:16-alpine
+    container_name: postgres-auth
+    <<: *restart-policy
+    environment:
+      POSTGRES_USER: ${AUTH_DB_USER:-auth_user}
+      POSTGRES_PASSWORD: ${AUTH_DB_PASSWORD:-auth_pass}
+      POSTGRES_DB: ${AUTH_DB_NAME:-auth_db}
+      # Tune shared_buffers to 25% of available memory (256MB container)
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    command: >
+      postgres
+      -c shared_buffers=64MB
+      -c max_connections=100
+      -c log_statement=none
+      -c log_min_duration_statement=1000
+      -c ssl=off
+    volumes:
+      - postgres_auth_data:/var/lib/postgresql/data
+      - ./infrastructure/db/migrations/auth:/docker-entrypoint-initdb.d:ro
+    networks:
+      payment_network:
+        aliases: [postgres-auth]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AUTH_DB_USER:-auth_user} -d ${AUTH_DB_NAME:-auth_db}"]
+      <<: *hc-defaults
+    logging: *default-logging
+    # No host port — internal only; use psql via docker exec
+    expose: ["5432"]
+
+  # ── PostgreSQL: Payment DB ────────────────────────────────────────────
+  postgres-payment:
+    image: postgres:16-alpine
+    container_name: postgres-payment
+    <<: *restart-policy
+    environment:
+      POSTGRES_USER: ${PAY_DB_USER:-pay_user}
+      POSTGRES_PASSWORD: ${PAY_DB_PASSWORD:-pay_pass}
+      POSTGRES_DB: ${PAY_DB_NAME:-payment_db}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    command: >
+      postgres
+      -c shared_buffers=128MB
+      -c max_connections=200
+      -c log_statement=none
+      -c log_min_duration_statement=500
+      -c ssl=off
+    volumes:
+      - postgres_payment_data:/var/lib/postgresql/data
+      - ./infrastructure/db/migrations/payment:/docker-entrypoint-initdb.d:ro
+    networks:
+      payment_network:
+        aliases: [postgres-payment]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PAY_DB_USER:-pay_user} -d ${PAY_DB_NAME:-payment_db}"]
+      <<: *hc-defaults
+    logging: *default-logging
+    expose: ["5432"]
+
+  # ── Redis ─────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7.4-alpine
+    container_name: redis
+    <<: *restart-policy
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+      --requirepass ${REDIS_PASSWORD:-redis_dev_pass}
+      --loglevel notice
+    volumes:
+      - redis_data:/data
+    networks:
+      payment_network:
+        aliases: [redis]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-redis_dev_pass}", "ping"]
+      <<: *hc-defaults
+    logging: *default-logging
+    expose: ["6379"]
+
+  # ── Zookeeper (Kafka dependency) ──────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.7.0
+    container_name: zookeeper
+    <<: *restart-policy
+    profiles: [infra, full]
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_MAX_CLIENT_CNXNS: 60
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+    networks:
+      payment_network:
+        aliases: [zookeeper]
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc localhost 2181 | grep imok"]
+      <<: *hc-defaults
+    logging: *default-logging
+    expose: ["2181"]
+
+  # ── Kafka ─────────────────────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.7.0
+    container_name: kafka
+    <<: *restart-policy
+    profiles: [infra, full]
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1
+      KAFKA_LOG_RETENTION_HOURS: 168       # 7 days
+      KAFKA_LOG_RETENTION_BYTES: 1073741824 # 1 GB per partition
+      KAFKA_JVM_PERFORMANCE_OPTS: "-XX:+UseG1GC -XX:MaxGCPauseMillis=20"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      payment_network:
+        aliases: [kafka]
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+    expose: ["9092"]
+
+  # ════════════════════════════════════════════════════════════════════
+  # APPLICATION SERVICES
+  # ════════════════════════════════════════════════════════════════════
+
+  # ── Auth Service (FastAPI / Python) ──────────────────────────────────
+  auth-service:
+    build:
+      context: ./services/auth-service
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        VERSION: ${APP_VERSION:-dev}
+    image: ghcr.io/payment-platform/auth-service:${APP_VERSION:-dev}
+    container_name: auth-service
+    <<: *restart-policy
+    environment:
+      # Service identity
+      SERVICE_NAME: auth-service
+      ENVIRONMENT: development
+      DEBUG: ${DEBUG:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # Database — injected via env; in production use Vault
+      DATABASE_URL: postgresql+asyncpg://${AUTH_DB_USER:-auth_user}:${AUTH_DB_PASSWORD:-auth_pass}@postgres-auth:5432/${AUTH_DB_NAME:-auth_db}
+      # Redis
+      REDIS_URL: redis://:${REDIS_PASSWORD:-redis_dev_pass}@redis:6379/0
+      # JWT
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set (min 32 chars)}
+      JWT_ALGORITHM: HS256
+      JWT_ACCESS_TOKEN_EXPIRE_MINUTES: ${JWT_ACCESS_TTL:-15}
+      JWT_REFRESH_TOKEN_EXPIRE_DAYS: ${JWT_REFRESH_TTL:-7}
+      # Upstream services
+      PAYMENT_SERVICE_URL: http://payment-service:8080
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN must be set}
+      # CORS
+      ALLOWED_ORIGINS: '["http://localhost:3000","http://localhost:8080"]'
+      # Observability
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_SERVICE_NAME: auth-service
+      UVICORN_WORKERS: "2"
+    ports:
+      - "${AUTH_PORT:-8000}:8000"
+    networks:
+      payment_network:
+        aliases: [auth-service]
+    depends_on:
+      postgres-auth:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health/live || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging: *default-logging
+    # Read-only root FS; /tmp is a tmpfs mount (matches K8s readOnlyRootFilesystem)
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    security_opt:
+      - no-new-privileges:true
+    user: "1001:1001"
+
+  # ── Payment Service (Go / Gin) ────────────────────────────────────────
+  payment-service:
+    build:
+      context: ./services/payment-service
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        VERSION: ${APP_VERSION:-dev}
+    image: ghcr.io/payment-platform/payment-service:${APP_VERSION:-dev}
+    container_name: payment-service
+    <<: *restart-policy
+    environment:
+      SERVICE_NAME: payment-service
+      SERVICE_VERSION: ${APP_VERSION:-dev}
+      ENVIRONMENT: development
+      PORT: "8080"
+      DEBUG: ${DEBUG:-false}
+      # Database
+      DATABASE_URL: postgres://${PAY_DB_USER:-pay_user}:${PAY_DB_PASSWORD:-pay_pass}@postgres-payment:5432/${PAY_DB_NAME:-payment_db}
+      # Kafka
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_TOPIC: payment-events
+      # JWT (same secret — both services share it for inter-service auth)
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set}
+      # Observability
+      OTEL_EXPORTER_OTLP_ENDPOINT: jaeger:4318
+      OTEL_SERVICE_NAME: payment-service
+    ports:
+      - "${PAYMENT_PORT:-8080}:8080"
+    networks:
+      payment_network:
+        aliases: [payment-service]
+    depends_on:
+      postgres-payment:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health/live || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *default-logging
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    user: "1001"
+
+  # ── Kong API Gateway ──────────────────────────────────────────────────
+  kong:
+    image: kong:3.8-alpine
+    container_name: kong
+    <<: *restart-policy
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/kong.yaml
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_ADMIN_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_LISTEN: "0.0.0.0:8001"
+      KONG_PROXY_LISTEN: "0.0.0.0:8000"
+      KONG_LOG_LEVEL: notice
+    volumes:
+      - ./infrastructure/gateway/kong.yaml:/kong/kong.yaml:ro
+    ports:
+      - "${KONG_HTTP_PORT:-80}:8000"
+      - "${KONG_ADMIN_PORT:-8001}:8001"   # Admin API — disable in prod
+    networks:
+      payment_network:
+        aliases: [kong, api-gateway]
+    depends_on:
+      auth-service:
+        condition: service_healthy
+      payment-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "kong health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+
+  # ════════════════════════════════════════════════════════════════════
+  # OBSERVABILITY STACK  (profile: obs)
+  # ════════════════════════════════════════════════════════════════════
+
+  # ── Jaeger (distributed tracing) ─────────────────────────────────────
+  jaeger:
+    image: jaegertracing/all-in-one:1.61
+    container_name: jaeger
+    <<: *restart-policy
+    profiles: [obs, full]
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+      LOG_LEVEL: warn
+    ports:
+      - "16686:16686"   # Jaeger UI
+      - "4318:4318"     # OTLP HTTP (used by services)
+    networks:
+      payment_network:
+        aliases: [jaeger]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:14269/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging: *default-logging
+
+  # ── Prometheus ────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: prometheus
+    <<: *restart-policy
+    profiles: [obs, full]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=10GB
+      - --web.enable-lifecycle
+      - --web.enable-admin-api
+    volumes:
+      - ./infrastructure/monitoring/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - ./infrastructure/monitoring/alerts:/etc/prometheus/alerts:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      payment_network:
+        aliases: [prometheus]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9090/-/healthy || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging: *default-logging
+    user: "65534"   # nobody
+
+  # ── Grafana ───────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: grafana
+    <<: *restart-policy
+    profiles: [obs, full]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin_dev_pass}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_LOG_LEVEL: warn
+      GF_PATHS_PROVISIONING: /etc/grafana/provisioning
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infrastructure/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "3000:3000"
+    networks:
+      payment_network:
+        aliases: [grafana]
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *default-logging
+
+  # ── Loki (log aggregation) ─────────────────────────────────────────────
+  loki:
+    image: grafana/loki:3.2.0
+    container_name: loki
+    <<: *restart-policy
+    profiles: [obs, full]
+    command: -config.file=/etc/loki/local-config.yaml
+    volumes:
+      - loki_data:/loki
+    ports:
+      - "3100:3100"
+    networks:
+      payment_network:
+        aliases: [loki]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3100/ready || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *default-logging
+
+  # ── Promtail (log shipper) ─────────────────────────────────────────────
+  promtail:
+    image: grafana/promtail:3.2.0
+    container_name: promtail
+    <<: *restart-policy
+    profiles: [obs, full]
+    volumes:
+      - /var/log:/var/log:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - ./infrastructure/monitoring/promtail-config.yaml:/etc/promtail/config.yaml:ro
+    command: -config.file=/etc/promtail/config.yaml
+    networks:
+      payment_network:
+        aliases: [promtail]
+    depends_on:
+      loki:
+        condition: service_healthy
+    logging: *default-logging
+
+  # ════════════════════════════════════════════════════════════════════
+  # DEV TOOLS  (profile: tools)
+  # ════════════════════════════════════════════════════════════════════
+
+  # ── Kafka UI ────────────────────────────────────────────────────────
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: kafka-ui
+    <<: *restart-policy
+    profiles: [tools, full]
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    ports:
+      - "8090:8080"
+    networks: [payment_network]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    logging: *default-logging
+
+  # ── pgAdmin (Postgres web UI) ──────────────────────────────────────
+  pgadmin:
+    image: dpage/pgadmin4:8.12
+    container_name: pgadmin
+    <<: *restart-policy
+    profiles: [tools, full]
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-dev@local.dev}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-pgadmin_pass}
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+    ports:
+      - "5050:80"
+    networks: [payment_network]
+    logging: *default-logging

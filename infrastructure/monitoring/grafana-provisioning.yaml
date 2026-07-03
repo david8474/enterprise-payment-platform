@@ -1,0 +1,148 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Grafana Provisioning Configuration
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHY PROVISIONING EXISTS
+# ────────────────────────
+# Without provisioning, dashboards and datasources must be created manually
+# through the Grafana UI. This is not reproducible across environments.
+# Provisioning loads configuration from disk at startup, making it GitOps-ready.
+#
+# SIDECAR (recommended for K8s)
+# ──────────────────────────────
+# The kiwigrid/k8s-sidecar container watches for ConfigMaps labelled
+# `grafana_dashboard: "1"` and writes their JSON to /var/lib/grafana/dashboards.
+# Grafana's file provider then loads them from disk.
+# This approach avoids restarting Grafana when dashboards change.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Datasources provisioning ─────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: payment-platform
+data:
+  datasources.yaml: |
+    apiVersion: 1
+
+    datasources:
+
+      # ── Prometheus (metrics) ──────────────────────────────────────────
+      # WHY: Primary metrics source. All Grafana panels that show RED metrics,
+      # gauges, and SLO burn rates query this datasource.
+      - name: Prometheus
+        type: prometheus
+        uid: prometheus-main
+        url: http://prometheus:9090
+        access: proxy
+        isDefault: true
+        jsonData:
+          httpMethod: POST
+          timeInterval: "15s"
+          exemplarTraceIdDestinations:
+            # Link metric exemplars to Jaeger traces.
+            # WHY: Clicking a data point in a Grafana panel shows the trace
+            # that caused that spike. No more log-grep-trace hunting.
+            - name: trace_id
+              datasourceUid: jaeger-main
+              urlDisplayLabel: "View Trace in Jaeger"
+        editable: false
+
+      # ── Loki (logs) ───────────────────────────────────────────────────
+      # WHY: Loki stores structured JSON logs from both services. Grafana's
+      # LogQL panel allows querying by service, level, trace_id, payment_id.
+      - name: Loki
+        type: loki
+        uid: loki-main
+        url: http://loki:3100
+        access: proxy
+        jsonData:
+          derivedFields:
+            # WHY: If a log line contains a trace_id, clicking it opens Jaeger.
+            # This creates a three-way link: metric → trace → log.
+            - name: trace_id
+              matcherRegex: '"trace_id":"([a-f0-9]{32})"'
+              url: '$${__value.raw}'
+              datasourceUid: jaeger-main
+              urlDisplayLabel: "Open Trace in Jaeger"
+            - name: payment_id
+              matcherRegex: '"payment_id":"([^"]+)"'
+              url: '/explore?datasource=loki-main&query={service="payment-service"}|json|payment_id="${__value.raw}"'
+              urlDisplayLabel: "All logs for this payment"
+        editable: false
+
+      # ── Jaeger (traces) ───────────────────────────────────────────────
+      # WHY: Distributed tracing shows the full request path across services.
+      # The W3C traceparent header connects Auth Service spans to Payment
+      # Service spans in a single trace tree.
+      - name: Jaeger
+        type: jaeger
+        uid: jaeger-main
+        url: http://jaeger:16686
+        access: proxy
+        jsonData:
+          tracesToLogs:
+            # WHY: Clicking a span in Jaeger opens the Loki logs for that trace.
+            datasourceUid: loki-main
+            tags: [service, pod]
+            filterByTraceID: true
+            filterBySpanID: false
+            lokiSearch: true
+          tracesToMetrics:
+            # WHY: Clicking a span shows related Prometheus metrics for that
+            # time window and service — closes the metrics→traces→logs loop.
+            datasourceUid: prometheus-main
+            tags:
+              - key: service.name
+                value: service
+            queries:
+              - name: "Request Rate"
+                query: "job:http_requests:rate5m{job=\"$${__tags.service}\"}"
+        editable: false
+
+  # ── Dashboards provisioning ────────────────────────────────────────────────
+  dashboards.yaml: |
+    apiVersion: 1
+
+    providers:
+      - name: payment-platform
+        orgId: 1
+        folder: "Payment Platform"
+        folderUid: "payment-platform-folder"
+        type: file
+        disableDeletion: true
+        updateIntervalSeconds: 30
+        allowUiUpdates: false
+        options:
+          path: /var/lib/grafana/dashboards
+          foldersFromFilesStructure: false
+
+  # ── Alerting provisioning (Grafana-managed alerts) ─────────────────────────
+  # WHY: Grafana 9+ can manage alert rules directly, separate from Prometheus
+  # Alertmanager. This contact point sends to the same Slack webhook.
+  alerting.yaml: |
+    apiVersion: 1
+
+    contactPoints:
+      - orgId: 1
+        name: slack-payments
+        receivers:
+          - uid: slack-payments-uid
+            type: slack
+            settings:
+              url: "${SLACK_WEBHOOK_URL}"
+              channel: "#payments-critical"
+              title: "{{ template \"slack.payment.title\" . }}"
+              text: "{{ template \"slack.payment.text\" . }}"
+
+    policies:
+      - orgId: 1
+        receiver: slack-payments
+        group_by: [alertname, service]
+        group_wait: 30s
+        group_interval: 5m
+        repeat_interval: 4h

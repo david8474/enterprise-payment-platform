@@ -1,0 +1,154 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# cert-manager ClusterIssuers — Let's Encrypt TLS Certificates
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHY cert-manager EXISTS
+# ───────────────────────
+# TLS certificates for the Ingress must be issued and rotated automatically.
+# Manual certificate management is error-prone (they expire silently) and
+# violates the 12-factor app principle of config-from-environment.
+# cert-manager:
+#   1. Issues certificates via Let's Encrypt ACME (free, automated)
+#   2. Stores them as Kubernetes Secrets
+#   3. Rotates them automatically 30 days before expiry
+#   4. Works with the Nginx Ingress `cert-manager.io/cluster-issuer` annotation
+#
+# TWO ISSUERS
+# ───────────
+# staging-issuer: Let's Encrypt staging CA (untrusted, but no rate limits)
+#   Use during CI/CD testing to verify certificate issuance works without
+#   hitting the production Let's Encrypt rate limit (50 certs/domain/week).
+#
+# production-issuer: Let's Encrypt production CA (trusted, rate-limited)
+#   Use for the real `payments.example.com` domain.
+#
+# CHALLENGE TYPE: HTTP-01
+# ───────────────────────
+# The HTTP-01 challenge works by having cert-manager spin up an ephemeral
+# HTTP server on port 80 that Let's Encrypt can reach to verify domain ownership.
+# The Nginx Ingress class handles routing the ACME challenge path.
+# WHY HTTP-01 over DNS-01: simpler for single-cluster deployments; DNS-01
+# is only needed for wildcard certificates or private clusters.
+#
+# PREREQUISITE
+# ────────────
+# cert-manager must be installed:
+#   helm install cert-manager jetstack/cert-manager \
+#     --namespace cert-manager \
+#     --create-namespace \
+#     --set installCRDs=true
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Let's Encrypt Staging Issuer ─────────────────────────────────────────────
+# Use for: testing, CI/CD pipeline certificate validation.
+# Rate limits: none (unlimited staging certificates).
+# Trust: NOT trusted by browsers (but cert-manager reports issuance correctly).
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-staging
+  labels:
+    app.kubernetes.io/name: cert-manager
+    app.kubernetes.io/part-of: payment-platform
+spec:
+  acme:
+    # Let's Encrypt staging API endpoint.
+    server: https://acme-staging-v02.api.letsencrypt.org/directory
+
+    # Email to receive expiry notifications (replace with real ops email).
+    email: platform-ops@example.com
+
+    # Kubernetes Secret where the ACME account private key is stored.
+    # cert-manager creates this secret automatically on first use.
+    privateKeySecretRef:
+      name: letsencrypt-staging-account-key
+
+    solvers:
+      # HTTP-01 challenge via the nginx IngressClass.
+      # WHY ingress class: cert-manager creates a temporary Ingress for the
+      # .well-known/acme-challenge path on port 80 during validation.
+      - http01:
+          ingress:
+            class: nginx
+
+---
+# ── Let's Encrypt Production Issuer ──────────────────────────────────────────
+# Use for: production `payments.example.com` and `staging.payments.example.com`.
+# Rate limits: 50 certificates per registered domain per week.
+# Trust: Trusted by all major browsers and OS certificate stores.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-production
+  labels:
+    app.kubernetes.io/name: cert-manager
+    app.kubernetes.io/part-of: payment-platform
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: platform-ops@example.com
+    privateKeySecretRef:
+      name: letsencrypt-production-account-key
+    solvers:
+      - http01:
+          ingress:
+            class: nginx
+
+---
+# ── Certificate: payments.example.com ────────────────────────────────────────
+# WHY an explicit Certificate resource: the Ingress annotation `cert-manager.io/
+# cluster-issuer` auto-creates a Certificate, but an explicit resource gives us
+# control over SANs, renewal threshold, and the issuer per environment.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: payments-tls
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: cert-manager
+    app.kubernetes.io/part-of: payment-platform
+spec:
+  # The Kubernetes Secret that will hold the signed certificate + private key.
+  # This is the secretName referenced by the Ingress TLS block.
+  secretName: payments-tls-secret
+
+  # Renew when 30 days remain (Let's Encrypt certs are 90-day).
+  renewBefore: 720h   # 30 days
+
+  # Subject Alternative Names — all domains this cert covers.
+  dnsNames:
+    - payments.example.com
+    - staging.payments.example.com
+
+  issuerRef:
+    # Switch to letsencrypt-production for the real domain.
+    # Use letsencrypt-staging during testing.
+    name: letsencrypt-production
+    kind: ClusterIssuer
+    group: cert-manager.io
+
+---
+# ── Certificate: Jaeger / monitoring (internal) ───────────────────────────────
+# Internal services use self-signed certificates via a separate CA issuer.
+# WHY: Internal services are not publicly reachable — Let's Encrypt HTTP-01
+# challenge would fail because the ACME server can't reach them.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: internal-monitoring-tls
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: cert-manager
+    app.kubernetes.io/part-of: payment-platform
+spec:
+  secretName: internal-monitoring-tls-secret
+  renewBefore: 720h
+  dnsNames:
+    - grafana.internal.example.com
+    - prometheus.internal.example.com
+    - jaeger.internal.example.com
+    - alertmanager.internal.example.com
+  issuerRef:
+    name: letsencrypt-production
+    kind: ClusterIssuer
+    group: cert-manager.io

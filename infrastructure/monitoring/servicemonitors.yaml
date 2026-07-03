@@ -1,0 +1,316 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Prometheus Operator ServiceMonitor CRDs — Payment Platform
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHY SERVICEMONITORS EXIST (vs static prometheus.yaml scrape_configs)
+# ────────────────────────────────────────────────────────────────────
+# The Prometheus Operator watches for ServiceMonitor CRDs and automatically
+# configures Prometheus to scrape the matching services. This is superior to
+# static scrape_configs because:
+#
+#   1. GitOps-native: scrape targets are defined next to the service in the
+#      same Kustomize overlay, not in a separate Prometheus config file.
+#   2. Auto-discovery: new pods matching the selector are scraped without
+#      a Prometheus restart.
+#   3. TLS & auth: each ServiceMonitor can carry its own TLS config / bearer
+#      token ref independently of other jobs.
+#   4. Label inheritance: pod labels (version, env, region) are automatically
+#      added to every scraped metric.
+#
+# PREREQUISITE
+# ────────────
+# The Prometheus Operator must be installed:
+#   helm install prometheus-operator prometheus-community/kube-prometheus-stack
+#
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Auth Service ServiceMonitor ──────────────────────────────────────────────
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: auth-service
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: auth-service
+    app.kubernetes.io/part-of: payment-platform
+    # This label MUST match the Prometheus CR's serviceMonitorSelector.
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: auth-service
+  namespaceSelector:
+    matchNames:
+      - payments
+  endpoints:
+    - port: http          # must match the Service port name
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+      # Honour the service's TLS (if HTTPS is enabled in future)
+      scheme: http
+      relabelings:
+        # Carry the pod's 'version' label into every metric.
+        - sourceLabels: [__meta_kubernetes_pod_label_app_kubernetes_io_version]
+          targetLabel: version
+        - sourceLabels: [__meta_kubernetes_pod_name]
+          targetLabel: pod
+        - sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: node
+      metricRelabelings:
+        # Drop high-cardinality Python internal metrics (not useful for alerting).
+        - sourceLabels: [__name__]
+          regex: "python_gc_.*"
+          action: drop
+
+---
+# ── Payment Service ServiceMonitor ──────────────────────────────────────────
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: payment-service
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: payment-service
+    app.kubernetes.io/part-of: payment-platform
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: payment-service
+  namespaceSelector:
+    matchNames:
+      - payments
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+      scheme: http
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_label_app_kubernetes_io_version]
+          targetLabel: version
+        - sourceLabels: [__meta_kubernetes_pod_name]
+          targetLabel: pod
+        - sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: node
+      metricRelabelings:
+        # Drop Go runtime metrics with very high cardinality (keep aggregates).
+        - sourceLabels: [__name__]
+          regex: "go_gc_duration_seconds.*"
+          action: drop
+
+---
+# ── PostgreSQL Exporter (auth-db) ServiceMonitor ─────────────────────────────
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: postgres-auth-exporter
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: postgres-auth-exporter
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: auth-postgres-exporter
+  namespaceSelector:
+    matchNames:
+      - payments
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 20s
+
+---
+# ── PostgreSQL Exporter (payment-db) ServiceMonitor ──────────────────────────
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: postgres-payment-exporter
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: postgres-payment-exporter
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: payment-postgres-exporter
+  namespaceSelector:
+    matchNames:
+      - payments
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 20s
+
+---
+# ── Redis Exporter ServiceMonitor ────────────────────────────────────────────
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: redis-exporter
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: redis-exporter
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: redis-exporter
+  namespaceSelector:
+    matchNames:
+      - payments
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+
+---
+# ── Kong API Gateway ServiceMonitor ──────────────────────────────────────────
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: kong-gateway
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: kong
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kong
+  namespaceSelector:
+    matchNames:
+      - payments
+  endpoints:
+    - port: admin       # Kong admin API port (8001) exposes /metrics
+      path: /metrics
+      interval: 15s
+
+---
+# ── PrometheusRule: Recording Rules CRD ──────────────────────────────────────
+# WHY: When using the Prometheus Operator, rule files are managed as CRDs
+# instead of ConfigMaps. This PrometheusRule CR packages the recording rules.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: payment-platform-recording-rules
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: payment-platform
+    release: prometheus
+spec:
+  groups:
+    - name: http_request_rates
+      interval: 15s
+      rules:
+        - record: job:http_requests:rate5m
+          expr: |
+            sum by (job) (rate(http_requests_total[5m]))
+
+        - record: job:http_errors:rate5m
+          expr: |
+            sum by (job) (
+              rate(http_requests_total{status_code=~"5.."}[5m])
+            )
+
+        - record: job:http_error_ratio:rate5m
+          expr: |
+            job:http_errors:rate5m / (job:http_requests:rate5m > 0)
+
+        - record: job:http_request_duration_seconds:p95
+          expr: |
+            histogram_quantile(0.95,
+              sum by (job, le) (
+                rate(http_request_duration_seconds_bucket[5m])
+              )
+            )
+
+        - record: job:http_request_duration_seconds:p99
+          expr: |
+            histogram_quantile(0.99,
+              sum by (job, le) (
+                rate(http_request_duration_seconds_bucket[5m])
+              )
+            )
+
+    - name: slo_burn_rates
+      interval: 15s
+      rules:
+        - record: payment_service:slo_error_rate:1h
+          expr: |
+            sum(rate(http_requests_total{job="payment-service", status_code=~"5.."}[1h]))
+            /
+            sum(rate(http_requests_total{job="payment-service"}[1h]))
+
+        - record: payment_service:slo_error_rate:6h
+          expr: |
+            sum(rate(http_requests_total{job="payment-service", status_code=~"5.."}[6h]))
+            /
+            sum(rate(http_requests_total{job="payment-service"}[6h]))
+
+        - record: payment_service:slo_burn_rate:1h
+          expr: payment_service:slo_error_rate:1h / 0.001
+
+        - record: payment_service:slo_burn_rate:6h
+          expr: payment_service:slo_error_rate:6h / 0.001
+
+        - record: auth_service:slo_error_rate:1h
+          expr: |
+            sum(rate(http_requests_total{job="auth-service", status_code=~"5.."}[1h]))
+            /
+            sum(rate(http_requests_total{job="auth-service"}[1h]))
+
+        - record: auth_service:slo_burn_rate:1h
+          expr: auth_service:slo_error_rate:1h / 0.001
+
+        - record: auth_service:slo_burn_rate:6h
+          expr: auth_service:slo_error_rate:6h / 0.001
+
+    - name: payment_business_metrics
+      interval: 15s
+      rules:
+        - record: platform:payment_created:rate5m
+          expr: |
+            sum by (currency, payment_method) (
+              rate(payment_created_total[5m])
+            )
+
+        - record: platform:payment_volume:rate5m
+          expr: |
+            sum by (currency) (rate(payment_amount_total[5m]))
+
+        - record: platform:refund_ratio:rate5m
+          expr: |
+            sum(rate(payment_refund_total[5m]))
+            /
+            sum(rate(payment_created_total[5m]))
+
+        - record: platform:auth_login_failure:rate5m
+          expr: |
+            sum(rate(auth_login_total{status="failure"}[5m]))
+
+        - record: platform:auth_lockout:rate5m
+          expr: |
+            sum(rate(auth_lockout_total[5m]))
+
+        - record: platform:kafka_consumer_lag:sum
+          expr: |
+            sum by (consumergroup, topic) (kafka_consumer_group_lag)
+
+        - record: platform:postgres_connection_utilization
+          expr: |
+            pg_stat_activity_count / pg_settings_max_connections
+
+        - record: platform:redis_memory_utilization
+          expr: |
+            redis_memory_used_bytes / redis_memory_max_bytes
+
+        - record: platform:idempotency_hit_ratio:rate5m
+          expr: |
+            sum(rate(payment_idempotency_hits_total[5m]))
+            /
+            sum(rate(payment_created_total[5m]))

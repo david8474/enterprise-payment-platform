@@ -1,0 +1,157 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# golangci-lint Configuration — Payment Service
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHY EACH LINTER IS ENABLED
+# ──────────────────────────
+#   errcheck      — Every error return in payment code MUST be checked.
+#                   A silenced sql.ErrNoRows can mean a double-charge.
+#   gosec         — Security-oriented: SQL injection, weak crypto, hardcoded
+#                   credentials, unsafe reflect. Critical for PCI-DSS scope.
+#   govet         — Catches misuse of sync.Mutex, unsafe pointer arithmetic,
+#                   and other compiler-detectable bugs.
+#   staticcheck   — Deep analysis: unreachable code, deprecated API usage,
+#                   incorrect string format verbs.
+#   unused        — Dead code is a maintenance liability and a security risk
+#                   (orphaned handlers with no AuthN).
+#   misspell      — Typos in error messages surface in Slack alerts and PD
+#                   pages; fix them at lint time not at 3 AM.
+#   gocyclo       — Cyclomatic complexity > 15 means the function is too hard
+#                   to test; forces decomposition into use-case methods.
+#   funlen        — Functions > 80 lines break Single Responsibility. Split
+#                   into domain/application/infrastructure layers.
+#   goimports     — Import order: stdlib, external, internal. Consistent style.
+#   revive        — Successor to golint; enforces Go naming conventions and
+#                   exported comment requirements.
+#   godot         — Comments end with a period (doc generation consistency).
+#   noctx         — HTTP requests without context leak goroutines on timeout.
+#   bodyclose     — Unclosed response bodies cause connection pool exhaustion.
+#   sqlcloserows  — Unclosed sql.Rows cause connection leaks to PostgreSQL.
+#   exportloopref — Loop variable capture by pointer is a classic Go gotcha.
+#   exhaustive    — Exhaustive enum switches catch missing payment status cases.
+#   wrapcheck     — Errors from external packages must be wrapped with context
+#                   so stack traces reach Sentry/Jaeger correctly.
+# ─────────────────────────────────────────────────────────────────────────────
+
+run:
+  timeout: 5m
+  tests: true
+  # Analyse the whole module, not just changed files.
+  whole-files: true
+
+output:
+  formats:
+    - format: colored-line-number
+  sort-results: true
+
+linters-settings:
+  errcheck:
+    # Check for errors even when assigned to blank identifier (_).
+    check-blank: true
+    # Also check type assertions.
+    check-type-assertions: true
+
+  gosec:
+    # Minimum severity to report.
+    severity: medium
+    confidence: medium
+    excludes:
+      # G104 errors unhandled in defer — we handle explicitly via named returns.
+      - G104
+
+  gocyclo:
+    # Maximum cyclomatic complexity per function.
+    min-complexity: 15
+
+  funlen:
+    # Maximum lines per function (blank lines and comments excluded).
+    lines: 80
+    statements: 60
+
+  goimports:
+    # Local module prefix — imports are grouped: stdlib | external | local.
+    local-prefixes: payment-platform/payment-service
+
+  revive:
+    rules:
+      - name: exported
+        arguments: ["checkPrivateReceivers", "sayRepetitiveInsteadOfStutters"]
+      - name: var-naming
+      - name: package-comments
+      - name: error-strings
+      - name: error-return
+      - name: if-return
+      - name: increment-decrement
+      - name: range
+
+  godot:
+    scope: declarations   # only exported declarations must end with period
+    capital: true
+
+  wrapcheck:
+    ignoreSigs:
+      # Allow unwrapped errors from our own domain package.
+      - "domain.ErrPaymentNotFound"
+      - "domain.ErrInvalidAmount"
+      - "domain.ErrDuplicateIdempotencyKey"
+
+  exhaustive:
+    default-signifies-exhaustive: true
+
+  staticcheck:
+    checks: ["all"]
+
+  misspell:
+    locale: US
+
+linters:
+  disable-all: true
+  enable:
+    # Correctness
+    - errcheck
+    - govet
+    - staticcheck
+    - unused
+    - exportloopref
+    - bodyclose
+    - sqlcloserows
+    - noctx
+
+    # Security
+    - gosec
+
+    # Complexity / maintainability
+    - gocyclo
+    - funlen
+    - exhaustive
+    - wrapcheck
+
+    # Style / consistency
+    - goimports
+    - revive
+    - misspell
+    - godot
+
+issues:
+  # Don't report issues in auto-generated or vendored files.
+  exclude-rules:
+    - path: "_test\\.go"
+      linters:
+        - funlen       # test helpers are allowed to be longer
+        - wrapcheck    # test code does not need error wrapping
+        - godot        # test descriptions don't need trailing periods
+
+    - path: "cmd/"
+      linters:
+        - wrapcheck    # main() wiring code is exempt
+
+    - path: "internal/contract/"
+      linters:
+        - revive       # wire type names match proto/JSON conventions
+
+  # Show all issues (no hidden cap).
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+  # Fix auto-fixable issues (import ordering, misspell).
+  fix: false

@@ -1,0 +1,395 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Alerting Rules — Payment Platform
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# ALERT DESIGN PRINCIPLES
+# ───────────────────────
+# 1. Alert on SYMPTOMS, not causes. "Payment error rate is high" (symptom)
+#    is better than "PostgreSQL has high lock wait" (cause). Cause alerts
+#    appear in a second group for diagnostics, not paging.
+#
+# 2. Every critical alert has a runbook_url. Engineers should never page
+#    without knowing the first three steps to take.
+#
+# 3. SLO burn rate alerting (multi-window) is used instead of simple
+#    thresholds to minimise false positives. See recording_rules/ for
+#    the pre-computed burn rates.
+#
+# 4. Severity levels:
+#      critical  — page the on-call engineer immediately (PagerDuty)
+#      warning   — post to Slack #alerts, no page
+#      info      — post to Slack #monitoring for awareness
+#
+# 5. `for:` duration: critical ≥ 1m, warning ≥ 5m, info ≥ 15m.
+#    This absorbs brief spikes (deploys, GC pauses) without false pages.
+# ─────────────────────────────────────────────────────────────────────────────
+
+groups:
+
+  # ── SLO Burn Rate Alerts (multi-window) ──────────────────────────────────
+  # Based on Google SRE Workbook Chapter 5.
+  # Payment Service target: 99.9% availability (30-day window).
+  # Auth Service target: 99.9% availability.
+  - name: slo_burn_rate
+    interval: 1m
+    rules:
+
+      # ── Payment Service: Fast Burn (page immediately) ─────────────────
+      # Burn rate > 14× for 1h + burn rate > 14× for 5m means we'll exhaust
+      # the 30-day error budget in < 2 days if this continues.
+      - alert: PaymentServiceErrorBudgetBurnFast
+        expr: |
+          payment_service:slo_burn_rate:1h > 14
+          and
+          payment_service:slo_burn_rate:6h > 14
+        for: 1m
+        labels:
+          severity: critical
+          team: payments
+          slo: availability
+        annotations:
+          summary: "Payment Service burning error budget at {{ $value | humanize }}× rate"
+          description: >
+            The payment service error rate is {{ $value | humanize }}× faster than the
+            allowed budget. At this rate the 30-day error budget will be exhausted in
+            {{ printf "%.1f" (div 720.0 $value) }} hours.
+          runbook_url: "https://wiki.internal/runbooks/payment-error-budget-burn"
+          dashboard_url: "https://grafana.internal/d/payment-slo"
+
+      # ── Payment Service: Slow Burn (warn, no page) ─────────────────────
+      - alert: PaymentServiceErrorBudgetBurnSlow
+        expr: |
+          payment_service:slo_burn_rate:6h > 6
+          and
+          payment_service:slo_burn_rate:1h > 6
+        for: 15m
+        labels:
+          severity: warning
+          team: payments
+          slo: availability
+        annotations:
+          summary: "Payment Service slowly burning error budget at {{ $value | humanize }}× rate"
+          description: >
+            The payment service is consuming its error budget at {{ $value | humanize }}×
+            the nominal rate. Investigate before it becomes critical.
+          runbook_url: "https://wiki.internal/runbooks/payment-error-budget-burn"
+
+      # ── Auth Service: Fast Burn ──────────────────────────────────────
+      - alert: AuthServiceErrorBudgetBurnFast
+        expr: |
+          auth_service:slo_burn_rate:1h > 14
+          and
+          auth_service:slo_burn_rate:6h > 14
+        for: 1m
+        labels:
+          severity: critical
+          team: platform
+          slo: availability
+        annotations:
+          summary: "Auth Service burning error budget at {{ $value | humanize }}× rate"
+          description: >
+            The auth service error rate is {{ $value | humanize }}× the allowed budget.
+            All payment requests will fail if auth is down.
+          runbook_url: "https://wiki.internal/runbooks/auth-error-budget-burn"
+
+  # ── Latency SLO Alerts ────────────────────────────────────────────────────
+  - name: latency_slo
+    interval: 1m
+    rules:
+
+      # Payment P95 > 1s for 5 min — latency SLO violation.
+      - alert: PaymentHighLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum(rate(http_request_duration_seconds_bucket{job="payment-service"}[5m])) by (le)
+          ) > 1.0
+        for: 5m
+        labels:
+          severity: warning
+          team: payments
+        annotations:
+          summary: "Payment Service P95 latency {{ $value | humanizeDuration }} > 1s SLO"
+          description: >
+            P95 request latency for the payment service has exceeded 1 second for 5 minutes.
+            This breaches the latency SLO. Check slow queries and connection pool saturation.
+          runbook_url: "https://wiki.internal/runbooks/payment-latency"
+
+      # Payment P99 > 3s — severe; likely blocking transactions.
+      - alert: PaymentHighLatencyP99
+        expr: |
+          histogram_quantile(0.99,
+            sum(rate(http_request_duration_seconds_bucket{job="payment-service"}[5m])) by (le)
+          ) > 3.0
+        for: 2m
+        labels:
+          severity: critical
+          team: payments
+        annotations:
+          summary: "Payment Service P99 latency {{ $value | humanizeDuration }} > 3s — SLA breach risk"
+          runbook_url: "https://wiki.internal/runbooks/payment-latency"
+
+      # Auth P95 > 500ms — impacts every payment request (auth is on the hot path).
+      - alert: AuthHighLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum(rate(http_request_duration_seconds_bucket{job="auth-service"}[5m])) by (le)
+          ) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Auth Service P95 latency {{ $value | humanizeDuration }} > 500ms"
+          runbook_url: "https://wiki.internal/runbooks/auth-latency"
+
+  # ── Payment Business Alerts ───────────────────────────────────────────────
+  - name: payment_business
+    interval: 30s
+    rules:
+
+      # Zero payment throughput — payment_created_total has stopped incrementing.
+      # WHY: A rate of 0 during business hours means the create endpoint is broken.
+      - alert: PaymentThroughputZero
+        expr: |
+          sum(rate(payment_created_total[5m])) == 0
+          and
+          hour() >= 6 and hour() <= 22
+        for: 3m
+        labels:
+          severity: critical
+          team: payments
+        annotations:
+          summary: "Payment throughput is ZERO — no payments processed in 5 minutes"
+          description: >
+            The payment_created_total counter has not incremented for 3 minutes during
+            business hours. This likely means the create endpoint is broken or unreachable.
+          runbook_url: "https://wiki.internal/runbooks/payment-throughput-zero"
+
+      # Payment processing backlog.
+      - alert: PaymentProcessingBacklog
+        expr: |
+          sum(payment_processing_queue_depth) > 1000
+        for: 3m
+        labels:
+          severity: critical
+          team: payments
+        annotations:
+          summary: "Payment processing queue depth {{ $value }} > 1000"
+          runbook_url: "https://wiki.internal/runbooks/payment-backlog"
+
+      # High refund rate — could indicate fraud, integration bug, or batch error.
+      - alert: PaymentHighRefundRate
+        expr: |
+          platform:refund_ratio:rate5m > 0.05
+        for: 10m
+        labels:
+          severity: warning
+          team: payments
+        annotations:
+          summary: "Refund rate {{ $value | humanizePercentage }} > 5% of payments"
+          description: >
+            Refunds are exceeding 5% of payment volume over the last 5 minutes.
+            This could indicate a fraud wave, a bad integration, or a bulk refund job.
+          runbook_url: "https://wiki.internal/runbooks/high-refund-rate"
+
+      # Idempotency key collision spike — clients retrying too aggressively.
+      - alert: PaymentIdempotencySpike
+        expr: |
+          platform:idempotency_hit_ratio:rate5m > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          team: payments
+        annotations:
+          summary: "Idempotency key hit rate {{ $value | humanizePercentage }} > 50%"
+          description: >
+            More than 50% of payment requests are hitting existing idempotency keys.
+            Clients may be looping on retries or a deploy caused duplicate submissions.
+          runbook_url: "https://wiki.internal/runbooks/idempotency-spike"
+
+  # ── Auth / Security Alerts ────────────────────────────────────────────────
+  - name: auth_security
+    interval: 15s
+    rules:
+
+      # Login failure spike — likely brute-force attack.
+      - alert: AuthLoginFailureSpike
+        expr: |
+          platform:auth_login_failure:rate5m > 10
+        for: 2m
+        labels:
+          severity: critical
+          team: security
+        annotations:
+          summary: "Auth login failures: {{ $value | humanize }} failures/sec — possible brute force"
+          description: >
+            Login failure rate has exceeded 10/second for 2 minutes. This pattern
+            is consistent with a credential stuffing or brute-force attack.
+            Consider enabling IP-based rate limiting at the Kong gateway layer.
+          runbook_url: "https://wiki.internal/runbooks/brute-force-detection"
+
+      # Account lockout rate — sustained lockouts indicate distributed attack.
+      - alert: AuthAccountLockoutSpike
+        expr: |
+          platform:auth_lockout:rate5m > 2
+        for: 5m
+        labels:
+          severity: warning
+          team: security
+        annotations:
+          summary: "Account lockout rate {{ $value | humanize }}/sec — possible distributed attack"
+          runbook_url: "https://wiki.internal/runbooks/account-lockout"
+
+  # ── Infrastructure: Database ──────────────────────────────────────────────
+  - name: infrastructure_database
+    interval: 30s
+    rules:
+
+      - alert: PostgresAuthDown
+        expr: up{job="postgres-auth"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Auth PostgreSQL is DOWN — all logins will fail"
+          runbook_url: "https://wiki.internal/runbooks/postgres-down"
+
+      - alert: PostgresPaymentDown
+        expr: up{job="postgres-payment"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: payments
+        annotations:
+          summary: "Payment PostgreSQL is DOWN — all payments will fail"
+          runbook_url: "https://wiki.internal/runbooks/postgres-down"
+
+      # Connection pool saturation — > 80% of max_connections used.
+      - alert: PostgresConnectionPoolSaturation
+        expr: |
+          platform:postgres_connection_utilization > 0.80
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "PostgreSQL connection pool {{ $value | humanizePercentage }} saturated"
+          description: >
+            Connection utilization is above 80%. New connections will start being
+            refused above max_connections. Consider increasing the pool size or
+            deploying a PgBouncer sidecar.
+          runbook_url: "https://wiki.internal/runbooks/postgres-connections"
+
+      # Long-running transactions block VACUUM and hold locks.
+      - alert: PostgresLongRunningTransaction
+        expr: |
+          max(pg_stat_activity_max_tx_duration{datname=~"(auth|payment)_db"}) > 300
+        for: 2m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "PostgreSQL transaction running for {{ $value | humanizeDuration }}"
+          runbook_url: "https://wiki.internal/runbooks/postgres-long-tx"
+
+  # ── Infrastructure: Redis ─────────────────────────────────────────────────
+  - name: infrastructure_redis
+    interval: 30s
+    rules:
+
+      - alert: RedisDown
+        expr: up{job="redis"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Redis is DOWN — token blacklist and session operations will fail"
+          description: >
+            Redis unavailability means: (1) logout does not take immediate effect,
+            (2) token refresh idempotency is broken, (3) rate limiting state is lost.
+          runbook_url: "https://wiki.internal/runbooks/redis-down"
+
+      - alert: RedisMemorySaturation
+        expr: |
+          platform:redis_memory_utilization > 0.90
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Redis memory {{ $value | humanizePercentage }} used"
+          description: >
+            Redis is above 90% memory capacity. When maxmemory is reached, the
+            allkeys-lru policy will evict token blacklist entries prematurely.
+          runbook_url: "https://wiki.internal/runbooks/redis-memory"
+
+  # ── Infrastructure: Kafka ─────────────────────────────────────────────────
+  - name: infrastructure_kafka
+    interval: 30s
+    rules:
+
+      - alert: KafkaConsumerLagCritical
+        expr: |
+          platform:kafka_consumer_lag:sum{consumergroup="payment-notification-group"} > 10000
+        for: 5m
+        labels:
+          severity: critical
+          team: payments
+        annotations:
+          summary: "Kafka consumer lag {{ $value }} > 10,000 — notification delivery severely delayed"
+          runbook_url: "https://wiki.internal/runbooks/kafka-lag"
+
+      - alert: KafkaConsumerLagWarning
+        expr: |
+          platform:kafka_consumer_lag:sum{consumergroup="payment-notification-group"} > 5000
+        for: 10m
+        labels:
+          severity: warning
+          team: payments
+        annotations:
+          summary: "Kafka consumer lag {{ $value }} > 5,000"
+          runbook_url: "https://wiki.internal/runbooks/kafka-lag"
+
+  # ── Kubernetes / Pod Health ───────────────────────────────────────────────
+  - name: kubernetes_health
+    interval: 30s
+    rules:
+
+      # Pod crash-looping in the payments namespace.
+      - alert: PodCrashLooping
+        expr: |
+          increase(kube_pod_container_status_restarts_total{namespace="payments"}[15m]) > 3
+        for: 1m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Pod {{ $labels.pod }}/{{ $labels.container }} crash-looping ({{ $value }} restarts/15m)"
+          runbook_url: "https://wiki.internal/runbooks/pod-crash-loop"
+
+      # Deployment replica count below desired — pod scheduling failure.
+      - alert: DeploymentReplicasUnavailable
+        expr: |
+          kube_deployment_status_replicas_unavailable{namespace="payments"} > 0
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "{{ $labels.deployment }} has {{ $value }} unavailable replicas"
+          runbook_url: "https://wiki.internal/runbooks/deployment-replicas"
+
+      # PVC nearing capacity (PostgreSQL data volume).
+      - alert: PersistentVolumeNearlyFull
+        expr: |
+          kubelet_volume_stats_used_bytes / kubelet_volume_stats_capacity_bytes
+          * 100 > 80
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "PVC {{ $labels.persistentvolumeclaim }} is {{ $value | humanize }}% full"
+          runbook_url: "https://wiki.internal/runbooks/pvc-full"

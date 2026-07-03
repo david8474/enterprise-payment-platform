@@ -1,0 +1,146 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Dependabot Configuration — Payment Platform
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHY DEPENDABOT EXISTS
+# ──────────────────────
+# Dependency vulnerabilities are the #1 source of payment platform breaches
+# (OWASP A06:2021 — Vulnerable and Outdated Components). Dependabot:
+#
+#   • Opens PRs automatically when upstream packages publish security fixes.
+#   • Groups non-security updates into batches to reduce PR noise.
+#   • Is free and requires zero infrastructure.
+#   • Integrates with GitHub's advisory database (GHSA) for CVE correlation.
+#
+# GROUPING STRATEGY
+# ─────────────────
+# Security fixes → individual PRs (reviewed urgently, merged fast).
+# Minor/patch non-security → grouped weekly PR (reviewed in normal cycle).
+# Major bumps → individual PRs with breaking-change review.
+#
+# ASSIGNEES / REVIEWERS
+# ──────────────────────
+# Replace "your-team" with the actual GitHub team slug.
+# ─────────────────────────────────────────────────────────────────────────────
+
+version: 2
+
+updates:
+
+  # ── GitHub Actions ─────────────────────────────────────────────────────────
+  # WHY: Pinned action versions (uses: action@v4) can lag behind security
+  # patches. Dependabot bumps major version pins and SHA-pinned actions.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "08:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 10
+    reviewers:
+      - your-team
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      actions-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  # ── Python (Auth Service) ───────────────────────────────────────────────────
+  # WHY: FastAPI, cryptography, SQLAlchemy, and Pydantic release security
+  # patches frequently. Grouping avoids PR spam while keeping security fast.
+  - package-ecosystem: pip
+    directory: /services/auth-service
+    schedule:
+      interval: weekly
+      day: monday
+      time: "08:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 15
+    reviewers:
+      - your-team
+    commit-message:
+      prefix: "chore(auth-service)"
+    groups:
+      # Group all patch/minor updates together — one PR per week.
+      python-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      # FastAPI + Starlette ecosystem — kept together because they are tightly
+      # coupled (a FastAPI minor can require a Starlette minor).
+      fastapi-ecosystem:
+        patterns:
+          - "fastapi"
+          - "starlette"
+          - "uvicorn"
+          - "httpx"
+          - "anyio"
+    ignore:
+      # Pin major versions manually after reviewing breaking changes.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  # ── Go (Payment Service) ────────────────────────────────────────────────────
+  # WHY: Go modules are audited via govulncheck. Dependabot catches vulns in
+  # go.sum deps that govulncheck might miss (e.g. transitive deps).
+  - package-ecosystem: gomod
+    directory: /services/payment-service
+    schedule:
+      interval: weekly
+      day: monday
+      time: "08:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 15
+    reviewers:
+      - your-team
+    commit-message:
+      prefix: "chore(payment-service)"
+    groups:
+      # Group all non-major Go module updates.
+      go-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      # OpenTelemetry SDK — grouped because all otel-* packages must stay
+      # in sync (they share internal wire format versioning).
+      opentelemetry:
+        patterns:
+          - "go.opentelemetry.io/*"
+      # Kubernetes client-go + controller-runtime — coupled releases.
+      k8s-client:
+        patterns:
+          - "k8s.io/*"
+          - "sigs.k8s.io/*"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  # ── Docker (Auth Service) ───────────────────────────────────────────────────
+  # WHY: Base image CVEs (e.g. python:3.12-slim OS packages) are caught here
+  # before Trivy sees them in CI.
+  - package-ecosystem: docker
+    directory: /services/auth-service
+    schedule:
+      interval: weekly
+      day: tuesday
+      time: "08:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    reviewers:
+      - your-team
+    commit-message:
+      prefix: "chore(docker/auth-service)"
+
+  # ── Docker (Payment Service) ────────────────────────────────────────────────
+  - package-ecosystem: docker
+    directory: /services/payment-service
+    schedule:
+      interval: weekly
+      day: tuesday
+      time: "08:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    reviewers:
+      - your-team
+    commit-message:
+      prefix: "chore(docker/payment-service)"

@@ -1,0 +1,119 @@
+# ── Namespace ────────────────────────────────────────────────────────────────
+# All platform resources live in the 'payments' namespace.
+# Isolation from kube-system and default namespaces is intentional — easier
+# to apply NetworkPolicy rules and RBAC scoping.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: payments
+  labels:
+    name: payments
+    app.kubernetes.io/part-of: payment-platform
+    # Tells the Pod Security Admission controller to enforce restricted standards
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+
+---
+# ── ServiceAccounts ───────────────────────────────────────────────────────────
+# Each service gets its own ServiceAccount so K8s RBAC and Vault
+# Kubernetes Auth can target them individually.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: auth-service
+  namespace: payments
+  labels:
+    app: auth-service
+  annotations:
+    # Vault Kubernetes Auth: which Vault role this SA may assume
+    vault.hashicorp.com/role: "auth-service"
+automountServiceAccountToken: false   # disabled; injected by Vault Agent sidecar only
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: payment-service
+  namespace: payments
+  labels:
+    app: payment-service
+  annotations:
+    vault.hashicorp.com/role: "payment-service"
+automountServiceAccountToken: false
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kong
+  namespace: payments
+  labels:
+    app: kong
+automountServiceAccountToken: false
+
+---
+# ── Role: auth-service ────────────────────────────────────────────────────────
+# Principle of least privilege: auth-service only needs to read its own Secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: auth-service
+  namespace: payments
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["auth-service-secrets"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["auth-service-config"]
+    verbs: ["get", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: auth-service
+  namespace: payments
+subjects:
+  - kind: ServiceAccount
+    name: auth-service
+    namespace: payments
+roleRef:
+  kind: Role
+  name: auth-service
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# ── Role: payment-service ─────────────────────────────────────────────────────
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: payment-service
+  namespace: payments
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["payment-service-secrets"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["payment-service-config"]
+    verbs: ["get", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: payment-service
+  namespace: payments
+subjects:
+  - kind: ServiceAccount
+    name: payment-service
+    namespace: payments
+roleRef:
+  kind: Role
+  name: payment-service
+  apiGroup: rbac.authorization.k8s.io

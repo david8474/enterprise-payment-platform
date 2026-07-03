@@ -1,0 +1,47 @@
+# Kustomize Production Overlay
+# Full resource allocation, strict PDBs, production image tags.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: payments
+
+resources:
+  - ../../base
+
+# Production image tags (CI/CD replaces 'latest' with semver tag)
+images:
+  - name: ghcr.io/payment-platform/auth-service
+    newTag: "1.0.0"
+  - name: ghcr.io/payment-platform/payment-service
+    newTag: "1.0.0"
+
+configMapGenerator:
+  - name: auth-service-config
+    behavior: merge
+    literals:
+      - ENVIRONMENT=production
+      - DEBUG=false
+      - LOG_LEVEL=INFO
+
+  - name: payment-service-config
+    behavior: merge
+    literals:
+      - ENVIRONMENT=production
+
+# Production: stricter resource limits, no debug
+patches:
+  - target:
+      kind: Deployment
+      name: auth-service
+    patch: |
+      - op: replace
+        path: /spec/replicas
+        value: 3
+
+  - target:
+      kind: Deployment
+      name: payment-service
+    patch: |
+      - op: replace
+        path: /spec/replicas
+        value: 3

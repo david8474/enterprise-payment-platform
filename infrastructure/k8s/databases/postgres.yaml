@@ -1,0 +1,408 @@
+# ── PostgreSQL Auth DB: StatefulSet ──────────────────────────────────────────
+# StatefulSet instead of Deployment: stable pod names + ordered rolling updates.
+# Each pod gets its own PVC (volumeClaimTemplates) — data survives pod restarts.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres-auth
+  namespace: payments
+  labels:
+    app: postgres-auth
+    app.kubernetes.io/name: postgres-auth
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: payment-platform
+spec:
+  serviceName: postgres-auth-headless   # must match headless service name
+  replicas: 1                           # single primary; use Patroni for HA
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app: postgres-auth
+  template:
+    metadata:
+      labels:
+        app: postgres-auth
+        app.kubernetes.io/name: postgres-auth
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9187"      # postgres_exporter sidecar
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: default
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999        # postgres user
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 60  # extra time for Postgres checkpoint
+
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5432
+              name: postgres
+              protocol: TCP
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-auth-credentials
+                  key: postgresql-username
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-auth-credentials
+                  key: postgresql-password
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-auth-credentials
+                  key: postgresql-database
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          args:
+            - postgres
+            - -c
+            - shared_buffers=256MB
+            - -c
+            - max_connections=100
+            - -c
+            - wal_level=logical
+            - -c
+            - log_min_duration_statement=500
+            - -c
+            - ssl=off
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U $POSTGRES_USER -d $POSTGRES_DB
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U $POSTGRES_USER -d $POSTGRES_DB
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false   # Postgres needs to write to PGDATA
+            runAsNonRoot: true
+            runAsUser: 999
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: postgres-auth-data
+              mountPath: /var/lib/postgresql/data
+            - name: init-scripts
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+
+        # ── Sidecar: postgres_exporter (Prometheus metrics) ────────────
+        - name: postgres-exporter
+          image: prometheuscommunity/postgres-exporter:v0.15.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 9187
+              name: metrics
+          env:
+            - name: DATA_SOURCE_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-auth-credentials
+                  key: postgresql-username
+          resources:
+            requests:
+              cpu: "10m"
+              memory: "32Mi"
+            limits:
+              cpu: "50m"
+              memory: "64Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 65534   # nobody
+            capabilities:
+              drop: [ALL]
+
+      volumes:
+        - name: init-scripts
+          configMap:
+            name: postgres-auth-init
+
+  # ── PersistentVolumeClaim template (one PVC per pod) ──────────────────
+  volumeClaimTemplates:
+    - metadata:
+        name: postgres-auth-data
+        labels:
+          app: postgres-auth
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: gp3
+        resources:
+          requests:
+            storage: 20Gi
+
+---
+# ── PostgreSQL Auth: Headless Service (stable DNS for StatefulSet) ────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-auth-headless
+  namespace: payments
+  labels:
+    app: postgres-auth
+spec:
+  type: ClusterIP
+  clusterIP: None            # headless — DNS returns pod IPs directly
+  selector:
+    app: postgres-auth
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+
+---
+# ── PostgreSQL Auth: ClusterIP Service (stable address for app connections) ───
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-auth
+  namespace: payments
+  labels:
+    app: postgres-auth
+spec:
+  type: ClusterIP
+  selector:
+    app: postgres-auth
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+
+---
+# ── PostgreSQL Auth: PodDisruptionBudget ──────────────────────────────────────
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: postgres-auth-pdb
+  namespace: payments
+spec:
+  maxUnavailable: 0    # never allow downtime on the primary
+  selector:
+    matchLabels:
+      app: postgres-auth
+
+---
+# ═══════════════════════════════════════════════════════════════════════════════
+# PostgreSQL Payment DB: StatefulSet
+# Same structure as auth DB; higher resource limits (financial transaction volume)
+# ═══════════════════════════════════════════════════════════════════════════════
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres-payment
+  namespace: payments
+  labels:
+    app: postgres-payment
+    app.kubernetes.io/name: postgres-payment
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: payment-platform
+spec:
+  serviceName: postgres-payment-headless
+  replicas: 1
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app: postgres-payment
+  template:
+    metadata:
+      labels:
+        app: postgres-payment
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9187"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 60
+
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5432
+              name: postgres
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-payment-credentials
+                  key: postgresql-username
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-payment-credentials
+                  key: postgresql-password
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-payment-credentials
+                  key: postgresql-database
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          args:
+            - postgres
+            - -c
+            - shared_buffers=512MB
+            - -c
+            - max_connections=200
+            - -c
+            - wal_level=logical
+            - -c
+            - log_min_duration_statement=200
+            - -c
+            - ssl=off
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          livenessProbe:
+            exec:
+              command: [sh, -c, "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB"]
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 6
+          readinessProbe:
+            exec:
+              command: [sh, -c, "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            runAsNonRoot: true
+            runAsUser: 999
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: postgres-payment-data
+              mountPath: /var/lib/postgresql/data
+            - name: init-scripts
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+
+        - name: postgres-exporter
+          image: prometheuscommunity/postgres-exporter:v0.15.0
+          ports:
+            - containerPort: 9187
+              name: metrics
+          resources:
+            requests:
+              cpu: "10m"
+              memory: "32Mi"
+            limits:
+              cpu: "50m"
+              memory: "64Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 65534
+            capabilities:
+              drop: [ALL]
+
+      volumes:
+        - name: init-scripts
+          configMap:
+            name: postgres-payment-init
+
+  volumeClaimTemplates:
+    - metadata:
+        name: postgres-payment-data
+        labels:
+          app: postgres-payment
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: gp3
+        resources:
+          requests:
+            storage: 100Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-payment-headless
+  namespace: payments
+  labels:
+    app: postgres-payment
+spec:
+  type: ClusterIP
+  clusterIP: None
+  selector:
+    app: postgres-payment
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-payment
+  namespace: payments
+  labels:
+    app: postgres-payment
+spec:
+  type: ClusterIP
+  selector:
+    app: postgres-payment
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: postgres-payment-pdb
+  namespace: payments
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: postgres-payment

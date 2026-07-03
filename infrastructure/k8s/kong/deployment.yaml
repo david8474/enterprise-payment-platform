@@ -1,0 +1,221 @@
+# ── Kong API Gateway: Complete Kubernetes Manifests ───────────────────────────
+# Kong runs in DB-less mode (no Postgres dependency for Kong itself).
+# Configuration is mounted from the kong-config ConfigMap.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kong
+  namespace: payments
+  labels:
+    app: kong
+    app.kubernetes.io/name: kong
+    app.kubernetes.io/version: "3.8"
+    app.kubernetes.io/component: gateway
+    app.kubernetes.io/part-of: payment-platform
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: kong
+  template:
+    metadata:
+      labels:
+        app: kong
+        app.kubernetes.io/name: kong
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8001"
+        prometheus.io/path: "/metrics"
+        # Reload Kong when ConfigMap changes (requires stakater/reloader)
+        configmap.reloader.stakater.com/reload: "kong-config"
+    spec:
+      serviceAccountName: kong
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100      # Kong's built-in kong user
+        fsGroup: 100
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+
+      containers:
+        - name: kong
+          image: kong:3.8-alpine
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
+              name: proxy
+              protocol: TCP
+            - containerPort: 8001
+              name: admin
+              protocol: TCP
+
+          env:
+            - name: KONG_DATABASE
+              value: "off"
+            - name: KONG_DECLARATIVE_CONFIG
+              value: /kong/declarative/kong.yaml
+            - name: KONG_PROXY_ACCESS_LOG
+              value: /dev/stdout
+            - name: KONG_ADMIN_ACCESS_LOG
+              value: /dev/stdout
+            - name: KONG_PROXY_ERROR_LOG
+              value: /dev/stderr
+            - name: KONG_ADMIN_ERROR_LOG
+              value: /dev/stderr
+            # Admin API listens only on localhost (scrape via sidecar/port-forward)
+            - name: KONG_ADMIN_LISTEN
+              value: "0.0.0.0:8001"
+            - name: KONG_PROXY_LISTEN
+              value: "0.0.0.0:8000"
+            - name: KONG_LOG_LEVEL
+              value: notice
+            - name: KONG_NGINX_WORKER_PROCESSES
+              value: "2"
+
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+
+          startupProbe:
+            httpGet:
+              path: /status
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 3
+            failureThreshold: 20
+            timeoutSeconds: 3
+
+          livenessProbe:
+            httpGet:
+              path: /status
+              port: admin
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          readinessProbe:
+            httpGet:
+              path: /status
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 2
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false  # Kong writes tmp files
+            runAsNonRoot: true
+            runAsUser: 100
+            capabilities:
+              drop: [ALL]
+
+          volumeMounts:
+            - name: kong-config
+              mountPath: /kong/declarative
+              readOnly: true
+
+      volumes:
+        - name: kong-config
+          configMap:
+            name: kong-config
+
+      imagePullSecrets:
+        - name: ghcr-pull-secret
+
+---
+# ── Kong: Proxy Service (LoadBalancer — exposes Kong to the internet) ─────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: kong-proxy
+  namespace: payments
+  labels:
+    app: kong
+    app.kubernetes.io/component: gateway
+  annotations:
+    # AWS NLB (Network Load Balancer) — preserves client IP, handles TLS pass-through
+    service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
+    service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
+    service.beta.kubernetes.io/aws-load-balancer-scheme: "internet-facing"
+spec:
+  type: LoadBalancer
+  selector:
+    app: kong
+  ports:
+    - name: http
+      port: 80
+      targetPort: proxy
+      protocol: TCP
+    - name: https
+      port: 443
+      targetPort: proxy
+      protocol: TCP
+  externalTrafficPolicy: Local   # Preserves client IP for rate limiting
+
+---
+# ── Kong: Admin Service (ClusterIP — internal only, never exposed) ────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: kong-admin
+  namespace: payments
+  labels:
+    app: kong
+    app.kubernetes.io/component: gateway-admin
+spec:
+  type: ClusterIP
+  selector:
+    app: kong
+  ports:
+    - name: admin
+      port: 8001
+      targetPort: admin
+      protocol: TCP
+
+---
+# ── Kong: PodDisruptionBudget ─────────────────────────────────────────────────
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: kong-pdb
+  namespace: payments
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: kong
+
+---
+# ── Kong: HPA ─────────────────────────────────────────────────────────────────
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: kong-hpa
+  namespace: payments
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: kong
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65

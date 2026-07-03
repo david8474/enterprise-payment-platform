@@ -1,0 +1,343 @@
+# ── Auth Service: Complete Deployment ────────────────────────────────────────
+# Includes: resource limits, startup/liveness/readiness probes, anti-affinity,
+# PodDisruptionBudget, HPA with CPU+Memory+custom metrics, security context.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-service
+  namespace: payments
+  labels:
+    app: auth-service
+    app.kubernetes.io/name: auth-service
+    app.kubernetes.io/version: "1.0.0"
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: payment-platform
+    app.kubernetes.io/managed-by: kubectl
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5        # keep 5 old ReplicaSets for rollback
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1                # +1 pod during rollout
+      maxUnavailable: 0          # zero-downtime: never remove a pod before a new one is Ready
+  selector:
+    matchLabels:
+      app: auth-service
+  template:
+    metadata:
+      labels:
+        app: auth-service
+        app.kubernetes.io/name: auth-service
+        app.kubernetes.io/version: "1.0.0"
+      annotations:
+        # Prometheus pod scraping (used when ServiceMonitor CRD is not available)
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+        # Vault Agent sidecar injection
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "auth-service"
+        vault.hashicorp.com/agent-inject-secret-config: "secret/data/payment-platform/auth-service"
+        vault.hashicorp.com/agent-inject-template-config: |
+          {{- with secret "secret/data/payment-platform/auth-service" -}}
+          export DATABASE_URL="{{ .Data.data.database_url }}"
+          export REDIS_URL="{{ .Data.data.redis_url }}"
+          export JWT_SECRET_KEY="{{ .Data.data.jwt_secret_key }}"
+          export INTERNAL_SERVICE_TOKEN="{{ .Data.data.internal_service_token }}"
+          {{- end }}
+        # Force pod restart when config checksum changes
+        checksum/config: "{{ include (print $.Template.BasePath \"/configmaps.yaml\") . | sha256sum }}"
+    spec:
+      serviceAccountName: auth-service
+
+      # Topology constraints: spread pods across AZs
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: auth-service
+
+      # Anti-affinity: never schedule two auth pods on the same node
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                  - key: app
+                    operator: In
+                    values: [auth-service]
+              topologyKey: kubernetes.io/hostname
+
+      # Pod-level security: non-root, seccomp
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+
+      # Do not inject default service account token
+      automountServiceAccountToken: false
+
+      # Give in-flight requests 30 extra seconds on pod termination
+      terminationGracePeriodSeconds: 35
+
+      # Init container: wait for Postgres to be ready before starting
+      initContainers:
+        - name: wait-for-postgres
+          image: busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              until nc -z postgres-auth.payments.svc.cluster.local 5432; do
+                echo "waiting for postgres-auth..."; sleep 2;
+              done
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: "10m"
+              memory: "16Mi"
+            limits:
+              cpu: "50m"
+              memory: "32Mi"
+
+      containers:
+        - name: auth-service
+          image: ghcr.io/payment-platform/auth-service:1.0.0
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
+              name: http
+              protocol: TCP
+
+          # Config from ConfigMap (non-secret values)
+          envFrom:
+            - configMapRef:
+                name: auth-service-config
+
+          # Secrets via K8s Secret (fallback when Vault Agent is not installed)
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: auth-service-secrets
+                  key: database-url
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: auth-service-secrets
+                  key: redis-url
+            - name: JWT_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: auth-service-secrets
+                  key: jwt-secret-key
+            - name: INTERNAL_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: auth-service-secrets
+                  key: internal-service-token
+            # Downward API: inject pod metadata for structured logs
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+
+          # ── Resource Management ──────────────────────────────────────
+          # requests: guaranteed allocation (used for scheduling)
+          # limits: hard cap (OOM kill if exceeded)
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+
+          # ── Probes ────────────────────────────────────────────────────
+          # startupProbe: gives the app time to start before liveness kicks in.
+          # Prevents premature restarts during slow cold starts (DB migration).
+          # failureThreshold * periodSeconds = max startup time = 30 * 3 = 90s
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 3
+            failureThreshold: 30
+            timeoutSeconds: 3
+
+          # livenessProbe: restart the container if it deadlocks.
+          # Only fires after startupProbe succeeds.
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+
+          # readinessProbe: stop sending traffic when the service is unhealthy.
+          # /health/ready checks DB + Redis connectivity.
+          # When this fails, the pod is removed from the Service's endpoint list.
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 2
+            successThreshold: 1
+
+          # ── Security ──────────────────────────────────────────────────
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1001
+            capabilities:
+              drop: [ALL]
+
+          # ── Graceful shutdown ────────────────────────────────────────
+          lifecycle:
+            preStop:
+              exec:
+                # Sleep 5s to let the load balancer drain connections
+                # before uvicorn starts rejecting new requests.
+                command: ["/bin/sh", "-c", "sleep 5"]
+
+          # ── Volume Mounts ─────────────────────────────────────────────
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: vault-secrets
+              mountPath: /vault/secrets
+              readOnly: true
+
+      # ── Volumes ────────────────────────────────────────────────────────
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: vault-secrets
+          emptyDir: {}    # populated by Vault Agent sidecar
+
+      imagePullSecrets:
+        - name: ghcr-pull-secret
+
+---
+# ── Auth Service: ClusterIP Service ─────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-service
+  namespace: payments
+  labels:
+    app: auth-service
+    app.kubernetes.io/name: auth-service
+    app.kubernetes.io/component: api
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "8000"
+spec:
+  type: ClusterIP
+  selector:
+    app: auth-service
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+      protocol: TCP
+  # Session affinity: NONE — stateless service, round-robin is fine
+  sessionAffinity: None
+
+---
+# ── Auth Service: HPA ────────────────────────────────────────────────────────
+# Scales on CPU (primary), Memory (secondary), and a custom Prometheus metric
+# for active token validations per second (business-meaningful metric).
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: auth-service-hpa
+  namespace: payments
+  labels:
+    app: auth-service
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: auth-service
+  minReplicas: 3
+  maxReplicas: 10
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60    # Wait 60s before scaling up again
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60             # Add max 2 pods every 60s
+    scaleDown:
+      stabilizationWindowSeconds: 300   # Wait 5 min before scaling down
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120            # Remove max 1 pod every 2 min
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+    # Custom metric: scale based on HTTP request rate (requires Prometheus Adapter)
+    - type: Pods
+      pods:
+        metric:
+          name: http_requests_per_second
+        target:
+          type: AverageValue
+          averageValue: "500"           # 500 req/s per pod before scaling
+
+---
+# ── Auth Service: PodDisruptionBudget ────────────────────────────────────────
+# Ensures at least 2 replicas are always available during cluster maintenance,
+# node upgrades, or voluntary disruptions.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: auth-service-pdb
+  namespace: payments
+  labels:
+    app: auth-service
+spec:
+  minAvailable: 2    # always keep at least 2 pods (prevents total outage during drain)
+  selector:
+    matchLabels:
+      app: auth-service

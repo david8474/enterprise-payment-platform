@@ -1,0 +1,371 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# OpenTelemetry Collector — Kubernetes Deployment
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHY THE OTEL COLLECTOR EXISTS (instead of direct export)
+# ─────────────────────────────────────────────────────────
+# Both services could export spans directly to Jaeger, but the Collector acts
+# as a central telemetry hub that provides:
+#
+#   1. DECOUPLING: Services target a single stable Collector endpoint.
+#      Switching from Jaeger to Grafana Tempo is a Collector config change,
+#      not a code change in every service.
+#
+#   2. BATCHING & RETRY: The Collector buffers spans in memory and retries
+#      failed exports, so a brief Jaeger unavailability doesn't lose traces.
+#
+#   3. TAIL SAMPLING: Drop 90% of healthy traces, keep 100% of error traces.
+#      This saves Jaeger storage while preserving all diagnostic data.
+#
+#   4. ATTRIBUTE ENRICHMENT: The Collector adds Kubernetes pod metadata
+#      (k8s.node.name, k8s.pod.uid) to every span without changing service code.
+#
+#   5. FAN-OUT: Simultaneously export to Jaeger (UI) AND Tempo (long-term).
+#      Both backends receive the same data with zero service-side change.
+#
+# PORTS
+# ─────
+# 4317  — OTLP gRPC receiver (services send spans here)
+# 4318  — OTLP HTTP receiver (fallback for HTTP-only environments)
+# 8889  — Prometheus metrics exporter (Collector self-metrics)
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── ConfigMap: Collector configuration ──────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-config
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: otel-collector
+    app.kubernetes.io/part-of: payment-platform
+data:
+  config.yaml: |
+    # ── Receivers ─────────────────────────────────────────────────────────
+    # Accept spans from both services via OTLP over HTTP and gRPC.
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+            max_recv_msg_size_mib: 4
+          http:
+            endpoint: 0.0.0.0:4318
+            cors:
+              allowed_origins: ["*"]
+
+    # ── Processors ────────────────────────────────────────────────────────
+    processors:
+
+      # Memory limiter: prevents OOM kills under trace storms.
+      # WHY: Without this, a sudden burst of 10k spans/s could OOM the Collector.
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: 400
+        spike_limit_mib: 128
+
+      # Batch processor: groups spans into batches for efficient export.
+      # WHY: Sending 512 spans in one HTTP call is 100× more efficient than
+      #      sending them individually.
+      batch:
+        send_batch_size: 512
+        timeout: 5s
+        send_batch_max_size: 1024
+
+      # Resource detection: attaches K8s node/pod metadata to every span.
+      # WHY: Without this, spans have no idea which node they ran on —
+      #      impossible to correlate traces with node-level CPU/memory issues.
+      resourcedetection:
+        detectors: [env, k8snode]
+        timeout: 5s
+        override: false
+
+      # Kubernetes attributes: enrich spans with pod labels and annotations.
+      k8sattributes:
+        auth_type: serviceAccount
+        passthrough: false
+        extract:
+          metadata:
+            - k8s.pod.name
+            - k8s.pod.uid
+            - k8s.deployment.name
+            - k8s.namespace.name
+            - k8s.node.name
+            - k8s.pod.start_time
+          labels:
+            - tag_name: app.kubernetes.io/version
+              key: app.kubernetes.io/version
+              from: pod
+        pod_association:
+          - sources:
+              - from: resource_attribute
+                name: k8s.pod.ip
+
+      # Tail sampling: keep 100% of error traces, 10% of healthy traces.
+      # WHY: A 99.9% healthy payment platform generates enormous trace volume.
+      #      We need ALL error traces (for debugging) but only a sample of
+      #      healthy ones (for latency distribution analysis).
+      tail_sampling:
+        decision_wait: 10s        # wait 10s for all spans of a trace
+        num_traces: 100000        # max traces in memory at once
+        expected_new_traces_per_sec: 1000
+        policies:
+          # Always keep error traces.
+          - name: errors-policy
+            type: status_code
+            status_code:
+              status_codes: [ERROR]
+
+          # Keep 100% of traces with payment.id attribute (financial audit trail).
+          - name: payment-traces-policy
+            type: string_attribute
+            string_attribute:
+              key: payment.id
+              values: [".*"]
+              enabled_regex_matching: true
+
+          # Keep 100% of slow traces (P99 > 1s).
+          - name: slow-traces-policy
+            type: latency
+            latency:
+              threshold_ms: 1000
+
+          # Sample 10% of all remaining (healthy + fast) traces.
+          - name: probabilistic-policy
+            type: probabilistic
+            probabilistic:
+              sampling_percentage: 10
+
+    # ── Exporters ─────────────────────────────────────────────────────────
+    exporters:
+
+      # Jaeger: distributed trace UI for real-time investigation.
+      otlp/jaeger:
+        endpoint: jaeger:4317
+        tls:
+          insecure: true
+        retry_on_failure:
+          enabled: true
+          initial_interval: 5s
+          max_interval: 30s
+          max_elapsed_time: 300s
+
+      # Grafana Tempo: long-term trace storage (queryable from Grafana).
+      # Uncomment when Tempo is deployed.
+      # otlp/tempo:
+      #   endpoint: tempo:4317
+      #   tls:
+      #     insecure: true
+
+      # Prometheus: Collector self-metrics (goroutines, queue depth, etc.)
+      prometheus:
+        endpoint: 0.0.0.0:8889
+        namespace: otelcol
+
+      # Debug exporter (development only — prints spans to stdout).
+      # debug:
+      #   verbosity: detailed
+
+      # Logging exporter: writes sampled spans to Collector logs for debugging.
+      logging:
+        verbosity: basic
+        sampling_initial: 5
+        sampling_thereafter: 100
+
+    # ── Extensions ────────────────────────────────────────────────────────
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+      pprof:
+        endpoint: 0.0.0.0:1777
+
+    # ── Pipelines ─────────────────────────────────────────────────────────
+    # Defines the flow: receiver → processor → exporter.
+    # Processors run in order; order matters (memory_limiter MUST be first).
+    service:
+      extensions: [health_check, pprof]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors:
+            - memory_limiter
+            - resourcedetection
+            - k8sattributes
+            - batch
+            - tail_sampling
+          exporters: [otlp/jaeger, logging]
+
+        metrics:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [prometheus]
+
+      telemetry:
+        logs:
+          level: info
+        metrics:
+          level: detailed
+          address: 0.0.0.0:8888
+
+---
+# ── Deployment ───────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: otel-collector
+    app.kubernetes.io/part-of: payment-platform
+    app.kubernetes.io/version: "0.104.0"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: otel-collector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: otel-collector
+        app.kubernetes.io/part-of: payment-platform
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8889"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: otel-collector
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: otel-collector
+          image: otel/opentelemetry-collector-contrib:0.104.0
+          imagePullPolicy: IfNotPresent
+          args: ["--config=/conf/config.yaml"]
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+              protocol: TCP
+            - name: otlp-http
+              containerPort: 4318
+              protocol: TCP
+            - name: metrics
+              containerPort: 8889
+              protocol: TCP
+            - name: healthz
+              containerPort: 13133
+              protocol: TCP
+          volumeMounts:
+            - name: config
+              mountPath: /conf
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          livenessProbe:
+            httpGet:
+              path: /
+              port: healthz
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /
+              port: healthz
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      volumes:
+        - name: config
+          configMap:
+            name: otel-collector-config
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+
+---
+# ── Service ──────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: otel-collector
+    app.kubernetes.io/part-of: payment-platform
+spec:
+  selector:
+    app.kubernetes.io/name: otel-collector
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+      protocol: TCP
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
+      protocol: TCP
+    - name: metrics
+      port: 8889
+      targetPort: metrics
+      protocol: TCP
+
+---
+# ── ServiceAccount ───────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: otel-collector
+  namespace: payments
+  labels:
+    app.kubernetes.io/name: otel-collector
+automountServiceAccountToken: true   # required for k8sattributes processor
+
+---
+# ── ClusterRole: read pod metadata ───────────────────────────────────────────
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: otel-collector
+  labels:
+    app.kubernetes.io/name: otel-collector
+rules:
+  - apiGroups: [""]
+    resources: [pods, namespaces, nodes]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [extensions]
+    resources: [replicasets]
+    verbs: [get, list, watch]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: otel-collector
+  labels:
+    app.kubernetes.io/name: otel-collector
+subjects:
+  - kind: ServiceAccount
+    name: otel-collector
+    namespace: payments
+roleRef:
+  kind: ClusterRole
+  name: otel-collector
+  apiGroup: rbac.authorization.k8s.io

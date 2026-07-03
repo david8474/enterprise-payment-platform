@@ -1,0 +1,95 @@
+# Kustomize Staging Overlay
+# Inherits from base; patches image tags and replica counts for staging.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: payments
+
+resources:
+  - ../../base
+
+# Override image tags (CI/CD replaces 'staging' with commit SHA)
+images:
+  - name: ghcr.io/payment-platform/auth-service
+    newTag: staging
+  - name: ghcr.io/payment-platform/payment-service
+    newTag: staging
+
+# Staging: fewer replicas, lower resources
+patches:
+  - target:
+      kind: Deployment
+      name: auth-service
+    patch: |
+      - op: replace
+        path: /spec/replicas
+        value: 2
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: "50m"
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/memory
+        value: "256Mi"
+
+  - target:
+      kind: Deployment
+      name: payment-service
+    patch: |
+      - op: replace
+        path: /spec/replicas
+        value: 2
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/memory
+        value: "32Mi"
+
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: auth-service-hpa
+    patch: |
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
+        path: /spec/maxReplicas
+        value: 4
+
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: payment-service-hpa
+    patch: |
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
+        path: /spec/maxReplicas
+        value: 8
+
+  # Staging: relax PDB to allow 1 unavailable (easier maintenance)
+  - target:
+      kind: PodDisruptionBudget
+      name: auth-service-pdb
+    patch: |
+      - op: replace
+        path: /spec/minAvailable
+        value: 1
+
+  - target:
+      kind: PodDisruptionBudget
+      name: payment-service-pdb
+    patch: |
+      - op: replace
+        path: /spec/minAvailable
+        value: 1
+
+configMapGenerator:
+  - name: auth-service-config
+    behavior: merge
+    literals:
+      - ENVIRONMENT=staging
+      - DEBUG=false
+      - LOG_LEVEL=DEBUG
+
+  - name: payment-service-config
+    behavior: merge
+    literals:
+      - ENVIRONMENT=staging

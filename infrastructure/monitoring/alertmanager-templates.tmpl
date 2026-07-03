@@ -1,0 +1,26 @@
+{{ define "slack.payment.title" -}}
+{{ if eq .Status "firing" }}🔴{{ else }}✅{{ end }}
+[{{ .Status | toUpper }}{{ if eq .Status "firing" }}:{{ .Alerts.Firing | len }}{{ end }}]
+{{ .GroupLabels.alertname }}
+{{- end }}
+
+{{ define "slack.payment.text" -}}
+{{ range .Alerts -}}
+*Summary:* {{ .Annotations.summary }}
+{{ if .Annotations.description -}}
+*Details:* {{ .Annotations.description }}
+{{ end -}}
+*Labels:*
+{{ range .Labels.SortedPairs -}}
+  • {{ .Name }}: `{{ .Value }}`
+{{ end -}}
+{{ if .Annotations.runbook_url -}}
+*Runbook:* <{{ .Annotations.runbook_url }}|View Runbook>
+{{ end -}}
+*Since:* {{ .StartsAt | since }}
+{{ end -}}
+{{- end }}
+
+{{ define "pagerduty.payment.description" -}}
+{{ .GroupLabels.alertname }}: {{ (index .Alerts 0).Annotations.summary }}
+{{- end }}

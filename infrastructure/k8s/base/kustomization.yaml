@@ -1,0 +1,32 @@
+# Kustomize Base: all shared resources
+# Applied by both staging and production overlays.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: payments
+
+resources:
+  # ── Core platform ──────────────────────────────────────────────────
+  - namespace-rbac.yaml
+  - configmaps.yaml
+  - secrets-template.yaml
+  - ../auth-service/deployment.yaml
+  - ../payment-service/deployment.yaml
+  - ../kong/deployment.yaml
+  # ── Databases ──────────────────────────────────────────────────────
+  - ../databases/postgres.yaml
+  - ../databases/redis.yaml
+  # ── Networking ─────────────────────────────────────────────────────
+  - ../networking/ingress.yaml
+  - ../networking/network-policies.yaml
+  - ../networking/cert-manager.yaml
+  # ── Observability ──────────────────────────────────────────────────
+  - ../monitoring/otel-collector.yaml
+  - ../monitoring/loki-promtail.yaml
+  - ../monitoring/grafana-dashboards.yaml
+  - ../monitoring/grafana-provisioning.yaml
+  - ../monitoring/servicemonitors.yaml
+
+commonLabels:
+  app.kubernetes.io/part-of: payment-platform
+  app.kubernetes.io/managed-by: kustomize

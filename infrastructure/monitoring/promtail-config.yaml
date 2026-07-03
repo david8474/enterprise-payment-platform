@@ -1,0 +1,170 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Promtail Configuration — Kubernetes Log Aggregation
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHY PROMTAIL EXISTS
+# ───────────────────
+# Both services emit structured JSON logs (structlog / zap). Promtail:
+#   1. Discovers all pods in the cluster via the Kubernetes API.
+#   2. Tails /var/log/pods/**/*.log on every node via DaemonSet.
+#   3. Parses JSON fields from each log line.
+#   4. Attaches Kubernetes metadata labels (pod, namespace, container, node).
+#   5. Forwards labelled log streams to Loki for storage and querying.
+#
+# WHY LABEL CARDINALITY MATTERS
+# ──────────────────────────────
+# Loki indexes labels (like Prometheus), not log content. High-cardinality
+# labels (user_id, payment_id) must NOT be labels — they should be log line
+# content queried with LogQL's line_format or json parser at query time.
+# Labels in this config: namespace, pod, container, node, service, level.
+# These have bounded cardinality (< 100 unique values in our cluster).
+#
+# PIPELINE STAGES
+# ───────────────
+# Stage order: docker (unwrap) → json (parse) → labels (extract) → timestamp
+# Each stage transforms the log entry before the next stage sees it.
+# ─────────────────────────────────────────────────────────────────────────────
+
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+  log_level: info
+
+positions:
+  filename: /tmp/positions.yaml
+  # Sync positions to disk every 10s to survive pod restarts.
+  sync_period: 10s
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+    # WHY batching: reduces HTTP overhead to Loki; 1MB or 1s, whichever first.
+    batchwait: 1s
+    batchsize: 1048576
+    # Back-pressure: if Loki is slow, buffer up to 10MB before dropping.
+    backoff_config:
+      min_period: 500ms
+      max_period: 5m
+      max_retries: 10
+    # Tenant ID for multi-tenant Loki deployments (single tenant here).
+    tenant_id: payment-platform
+    external_labels:
+      cluster: production
+
+scrape_configs:
+
+  # ── Kubernetes Pod Log Discovery ──────────────────────────────────────────
+  # WHY: The Kubernetes SD discovers all pods automatically. We relabel to
+  # extract useful pod labels and then filter to only the `payments` namespace.
+  - job_name: kubernetes-pods
+    kubernetes_sd_configs:
+      - role: pod
+
+    # Only scrape pods in the payments namespace (security boundary).
+    relabel_configs:
+      # Keep only pods in the payments namespace.
+      - source_labels: [__meta_kubernetes_namespace]
+        action: keep
+        regex: payments
+
+      # Attach namespace as label.
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+
+      # Attach pod name.
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+
+      # Attach container name.
+      - source_labels: [__meta_kubernetes_pod_container_name]
+        target_label: container
+
+      # Attach node name (for node-level correlation).
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
+
+      # Extract the app.kubernetes.io/name label as 'service' for LogQL queries.
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+        target_label: service
+
+      # Drop pods annotated with promtail.io/skip: "true".
+      - source_labels: [__meta_kubernetes_pod_annotation_promtail_io_skip]
+        action: drop
+        regex: "true"
+
+      # Log file path on the node filesystem.
+      - replacement: /var/log/pods/*$1/*.log
+        source_labels: [__meta_kubernetes_pod_uid, __meta_kubernetes_pod_container_name]
+        separator: /
+        regex: (.*)
+        target_label: __path__
+
+    pipeline_stages:
+
+      # ── Stage 1: Docker log format unwrap ─────────────────────────────
+      # Kubernetes stores logs in Docker JSON format:
+      #   {"log":"...", "stream":"stdout", "time":"..."}
+      # This stage extracts the actual log line from the 'log' field.
+      - docker: {}
+
+      # ── Stage 2: JSON parsing ──────────────────────────────────────────
+      # WHY: Both services emit structured JSON. Parsing fields here allows
+      # Loki to index 'level' and 'service' as labels for fast queries.
+      # Fields NOT extracted here (high-cardinality) are still queryable
+      # via LogQL's json() parser at query time:
+      #   {service="payment-service"} | json | payment_id="pay_xxx"
+      - json:
+          expressions:
+            level:       level
+            service:     service
+            timestamp:   timestamp
+            trace_id:    trace_id
+            span_id:     span_id
+            request_id:  request_id
+            # Payment-specific fields (not labels — high cardinality)
+            payment_id:  payment_id
+            merchant_id: merchant_id
+            # Auth-specific fields
+            user_id:     user_id
+            event:       event
+
+      # ── Stage 3: Promote low-cardinality fields to labels ──────────────
+      # WHY labels here: 'level' (debug/info/warn/error) and 'service' have
+      # < 10 unique values each — ideal for Loki label indexes.
+      # 'trace_id', 'payment_id' are NOT labels — they'd create millions of
+      # index entries and slow Loki to a crawl.
+      - labels:
+          level:
+          service:
+
+      # ── Stage 4: Normalise log level casing ────────────────────────────
+      # zap uses "info", structlog uses "info" — but some libraries use "INFO".
+      - template:
+          source: level
+          template: '{{ ToLower .Value }}'
+
+      # ── Stage 5: Parse timestamp from the structured log ───────────────
+      # WHY: Use the application's timestamp (more accurate than Promtail's
+      # receipt time). Falls back to current time if field is missing.
+      - timestamp:
+          source: timestamp
+          format: RFC3339Nano
+          fallback_formats:
+            - RFC3339
+            - "2006-01-02T15:04:05Z"
+
+      # ── Stage 6: Set output to the full original line ──────────────────
+      # Keeps the full structured JSON in Loki (not just extracted fields).
+      - output:
+          source: message
+
+      # ── Stage 7: Drop DEBUG logs in production ─────────────────────────
+      # WHY: Debug logs are 10-100× more voluminous than info. Dropping them
+      # in the Promtail pipeline keeps Loki storage costs manageable.
+      # Developers can re-enable debug by patching the environment ConfigMap.
+      - match:
+          selector: '{service=~"payment-service|auth-service"}'
+          stages:
+            - drop:
+                source: level
+                value: debug
+                drop_counter_reason: debug_log_dropped
