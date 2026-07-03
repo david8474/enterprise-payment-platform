@@ -128,7 +128,7 @@ jobs:
           exit-code: "1"
 
       - name: Upload SARIF to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         if: always()    # upload even on failure so findings are visible
         with:
           sarif_file: trivy-fs-${{ matrix.service }}.sarif
@@ -440,7 +440,7 @@ jobs:
           exit-code: "1"
 
       - name: Upload image scan SARIF
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         if: always()
         with:
           sarif_file: trivy-image-${{ matrix.service }}.sarif
