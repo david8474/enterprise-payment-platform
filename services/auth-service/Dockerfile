@@ -13,7 +13,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # Stage 1: Dependency installer
 # ─────────────────────────────────────────────────────────────────────────────
-FROM python:3.12-slim AS deps
+FROM python:3.14-slim AS deps
 
 WORKDIR /deps
 
@@ -32,7 +32,7 @@ RUN pip install --no-cache-dir --upgrade pip==24.2 \
 # ─────────────────────────────────────────────────────────────────────────────
 # Stage 2: Builder — compile source to .pyc bytecode
 # ─────────────────────────────────────────────────────────────────────────────
-FROM python:3.12-slim AS builder
+FROM python:3.14-slim AS builder
 
 WORKDIR /build
 
@@ -48,7 +48,7 @@ RUN python -m compileall -q app/
 # ─────────────────────────────────────────────────────────────────────────────
 # Stage 3: Runtime image — minimal, non-root, hardened
 # ─────────────────────────────────────────────────────────────────────────────
-FROM python:3.12-slim AS runtime
+FROM python:3.14-slim AS runtime
 
 LABEL org.opencontainers.image.title="auth-service"
 LABEL org.opencontainers.image.description="FastAPI Auth & Payment Gateway Service"
